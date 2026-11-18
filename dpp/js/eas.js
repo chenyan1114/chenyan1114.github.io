@@ -133,8 +133,9 @@ const easRevoke = (wallet, name, uid) => sendEasTx(wallet, "revoke", [{ schema: 
 
 /* ---------- VC lifecycle as attestations ---------- */
 /* fromBlock: the chain head when the VC was built; its attestations can only be newer, so log searches start there */
-function easStatusEntry(issuerDid, fromBlock = EAS.searchFrom) {
-  return { id: `${issuerDid}#eas`, type: EAS.statusType, eas: EAS.address, schema: easSchemaUid("vc"), chainId: ETHR.chainId, fromBlock };
+/* account: the attester, required for issuers other than did:ethr (see ledgerAccount in vc-ledger.js) */
+function easStatusEntry(issuerDid, fromBlock = EAS.searchFrom, account) {
+  return { id: `${issuerDid}#eas`, type: EAS.statusType, eas: EAS.address, schema: easSchemaUid("vc"), chainId: ETHR.chainId, fromBlock, ...(account && { account }) };
 }
 
 /* One VC's state, same shape as vcLedgerState (issued / suspended / revoked / reinstated / history),
@@ -197,27 +198,22 @@ async function easRecordVcEvent(wallet, action, vc, st) {
 }
 
 STATUS_METHODS[EAS.statusType] = {
-  async check(r, vc, entry, { rpcUrl } = {}) {
-    let info;
-    try {
-      info = DID_METHODS["did:ethr:"].parse(vc.issuer);
-    } catch {
-      r.fails.push(`${EAS.statusType} 只能用在 did:ethr 發證者（attester 必須是 issuer 的地址）`);
-      return;
-    }
+  async check(r, vc, entry, { rpcUrl, skipDigest } = {}) {
     if (!r.check(typeof vc.id === "string", "VC 有 id（attestation 以 keccak256(id) 對應這張 VC）", "VC 沒有 id，無法對應鏈上紀錄")) return;
     const ok = String(entry.eas).toLowerCase() === EAS.address.toLowerCase() && Number(entry.chainId) === ETHR.chainId && entry.schema === easSchemaUid("vc");
     if (!r.check(ok, `狀態記在 Sepolia 的 EAS 合約（schema ${String(entry.schema).slice(0, 10)}…）`, "credentialStatus 指向別的合約、鏈或 schema，本 demo 不認")) return;
+    const address = await ledgerAccount(r, vc, entry);
+    if (!address) return;
     let reader, st;
     try {
       reader = EAS.reader(rpcUrl || ETHR.defaultRpc);
-      st = await easVcState(reader, info.address, vc, entry.fromBlock);
+      st = await easVcState(reader, address, vc, entry.fromBlock);
     } catch (err) {
       r.warns.push(`讀不到 EAS 紀錄（${err.shortMessage || err.message}），無法確認是否已撤銷`);
       return;
     } finally {
       reader?.close?.();
     }
-    await reportLedgerState(r, st, vc, "這些 attestation 的 attester 都是 issuer 帳戶本人（只有 attester 能撤銷自己的 attestation）");
+    await reportLedgerState(r, st, vc, `這些 attestation 的 attester 都是 ${address}（只有 attester 能撤銷自己的 attestation）`, { skipDigest });
   },
 };

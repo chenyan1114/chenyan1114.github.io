@@ -34,7 +34,7 @@ const Store = {
     this.state = null;
   },
   fresh() {
-    return { version: 1, createdAt: nowIso(), orgs: {}, kms: {}, trust: [], models: {}, items: {}, passports: {},
+    return { version: 2, createdAt: nowIso(), orgs: {}, kms: {}, trust: [], models: {}, items: {}, passports: {},
       credentials: {}, statusLists: {}, registry: {}, audit: [], anchors: [], anchorAccount: null, listAnchors: {}, ui: { org: "fantech" } };
   },
   org(id) {
@@ -238,6 +238,32 @@ const Signer = {
     await Audit.append(orgId, "簽章", `${credType(unsigned)}（#${fragmentOf(keys.verificationMethod)}）`);
     return signed;
   },
+  /* SD-JWT VC (selective disclosure) from sdJwtIssue options, with the same active key */
+  async sdIssue(orgId, opts) {
+    const keys = KMS.signingKeys(orgId);
+    const compact = await VcEngine.sdJwt.issue(opts, keys);
+    await Audit.append(orgId, "簽章", `${sdTypeOf(opts.vct)}（SD-JWT，#${fragmentOf(keys.verificationMethod)}）`);
+    return compact;
+  },
+  /* The same credential as an SD-JWT VC for the holder's wallet, bound (cnf) to the holder's active key */
+  async sdJwt(orgId, vc, holderOrgId) {
+    const keys = KMS.signingKeys(orgId);
+    const compact = await VcEngine.sdJwt.fromVc(vc, keys, { holderKid: KMS.activeKey(holderOrgId)?.id });
+    await Audit.append(orgId, "簽章", `${credType(vc)}（SD-JWT，#${fragmentOf(keys.verificationMethod)}）`);
+    return compact;
+  },
+  /* The holder reveals only `paths` and signs the KB-JWT with the key the credential is bound to */
+  async sdPresent(orgId, compact, paths, request) {
+    const kid = sdDecodeJwt(sdParts(compact).jwt).payload.cnf?.kid;
+    const k = Store.state.kms[kid];
+    if (!k || k.orgId !== orgId || k.state === "revoked" || !KMS.handles.has(kid)) {
+      throw new Error("這張 SD-JWT 綁定的持有人金鑰已撤銷或不屬於本組織，請發證者重新簽發");
+    }
+    const holderKeys = VcEngine.keys.custodial.signer(Store.org(orgId).did, k, KMS.handles.get(kid));
+    const out = await VcEngine.sdJwt.present(compact, paths, { holderKeys, request });
+    await Audit.append(orgId, "簽章", `SD-JWT 出示（揭露 ${paths.length} 個欄位，#${fragmentOf(kid)}）`);
+    return out;
+  },
 };
 
 /* ---------- DID service: did:web documents, key rotation, key history ---------- */
@@ -245,8 +271,11 @@ const DidService = {
   url(org) { return DID_METHODS["did:web:"].parse(org.did).url; },
   // Retired keys stay listed so credentials they signed keep verifying; revoked keys disappear
   document(org) {
-    const service = org.kind === "root" && Store.state.anchorAccount ? [{ id: `${org.did}#anchor-account`, type: "DppAnchorAccount",
-      serviceEndpoint: `eip155:${ETHR.chainId}:${Store.state.anchorAccount}` }] : undefined;
+    const service = [];
+    if (org.kind === "root" && Store.state.anchorAccount) service.push({ id: `${org.did}#anchor-account`, type: "DppAnchorAccount",
+      serviceEndpoint: `eip155:${ETHR.chainId}:${Store.state.anchorAccount}` });
+    // Accounts allowed to write this org's VC records on chain; earlier ones stay so their records keep counting
+    if (org.ledgerAccounts?.length) service.push(ledgerAccountService(org.did, org.ledgerAccounts.map((a) => a.address)));
     return VcEngine.keys.custodial.didDocument(org.did, KMS.keysOf(org.id), { service });
   },
   publish(org) { Hosting.put(this.url(org), this.document(org)); },
@@ -471,7 +500,20 @@ const Issuance = {
     Store.state.credentials[vc.id] = { vc, kind, issuerOrg, holderOrg, createdAt: nowIso(), ...extra };
     return Store.state.credentials[vc.id];
   },
-  async issueIso(cbId, holderId, { standard, number, scope, validUntil, site }) {
+  /* credentialStatus for a new credential: entries in this org's status lists (default), or one on-chain entry
+     (ledger "eas" | "erc1056") pointing at the account the org publishes */
+  async statusFor(orgId, ledger = "list", purposes = ["revocation"]) {
+    if (!ledger || ledger === "list") {
+      const entries = [];
+      for (const p of purposes) entries.push(await StatusService.allocate(orgId, p));
+      return entries.length === 1 ? entries[0] : entries;
+    }
+    if (!ChainStatus.kinds[ledger]) throw new Error("未知的狀態紀錄方式：" + ledger);
+    const account = ChainStatus.account(orgId);
+    if (!account) throw new Error("請先綁定本機構的以太坊帳戶：鏈上紀錄由它寫入，而且要公布在 did.json");
+    return VcEngine.statusFor({ did: Store.org(orgId).did }, { ledger, account, blockNumber: () => ChainStatus.blockNumber() });
+  },
+  async issueIso(cbId, holderId, { standard, number, scope, validUntil, site, ledger = "list" }) {
     if (!standard || !number || !scope || !validUntil) throw new Error("標準、證書編號、範圍、到期日都必填");
     const cb = Store.org(cbId), holder = Store.org(holderId);
     const vc = await Signer.sign(cbId, {
@@ -482,14 +524,15 @@ const Issuance = {
       validFrom: nowIso(),
       validUntil: /^\d{4}-\d{2}-\d{2}$/.test(validUntil) ? validUntil + "T00:00:00Z" : validUntil,
       credentialSubject: { id: holder.did, name: holder.name, certificationStandard: standard, certificateNumber: number, scope, ...(site && { site }) },
-      credentialStatus: [await StatusService.allocate(cbId, "revocation"), await StatusService.allocate(cbId, "suspension")],
+      credentialStatus: await this.statusFor(cbId, ledger, ["revocation", "suspension"]),
     });
-    this.record(vc, "iso", cbId, holderId);
+    // The holder's wallet also gets the SD-JWT version (same id and status), to present only some fields
+    this.record(vc, "iso", cbId, holderId, { sdJwt: await Signer.sdJwt(cbId, vc, holderId) });
     await Audit.append(cbId, "簽發證書", `${standard} ${number} → ${holder.name}`);
     Store.save();
     return vc;
   },
-  async issueRepairer(brandId, repairerId, { scope }) {
+  async issueRepairer(brandId, repairerId, { scope, ledger = "list" }) {
     const brand = Store.org(brandId), rep = Store.org(repairerId);
     const vc = await Signer.sign(brandId, {
       "@context": [V2_CONTEXT],
@@ -499,9 +542,9 @@ const Issuance = {
       validFrom: nowIso(),
       validUntil: new Date(Date.now() + 365 * 864e5).toISOString(),
       credentialSubject: { id: rep.did, name: rep.name, authorizedBy: brand.name, scope: scope || "全系列產品" },
-      credentialStatus: await StatusService.allocate(brandId, "revocation"),
+      credentialStatus: await this.statusFor(brandId, ledger, ["revocation"]),
     });
-    this.record(vc, "repairer", brandId, repairerId);
+    this.record(vc, "repairer", brandId, repairerId, { sdJwt: await Signer.sdJwt(brandId, vc, repairerId) });
     await Audit.append(brandId, "授權維修商", rep.name);
     Store.save();
     return vc;
@@ -509,8 +552,9 @@ const Issuance = {
   heldBy(orgId, kind) { return Object.values(Store.state.credentials).filter((c) => c.holderOrg === orgId && (!kind || c.kind === kind)); },
   issuedBy(orgId, kind) { return Object.values(Store.state.credentials).filter((c) => c.issuerOrg === orgId && (!kind || c.kind === kind)); },
   entries(vc) { return [].concat(vc.credentialStatus ?? []); },
-  // "active" | "suspended" | "revoked", read from the published status lists
+  // "active" | "suspended" | "revoked", read from the published status lists; "chain" when the status lives on chain
   statusOf(vc) {
+    if (ChainStatus.kind(vc)) return "chain";
     const es = this.entries(vc);
     if (es.some((e) => e.statusPurpose === "revocation" && StatusService.isSet(e))) return "revoked";
     if (es.some((e) => e.statusPurpose === "suspension" && StatusService.isSet(e))) return "suspended";
@@ -518,6 +562,7 @@ const Issuance = {
   },
   async setStatus(vcId, purpose, on) {
     const rec = Store.state.credentials[vcId];
+    if (ChainStatus.kind(rec.vc)) throw new Error("這張憑證的狀態記在鏈上，要用綁定的帳戶在 MetaMask 送交易");
     const entry = this.entries(rec.vc).find((e) => e.statusPurpose === purpose);
     if (!entry) throw new Error(`這張憑證沒有 ${purpose} 狀態欄位`);
     await StatusService.set(entry, on);
@@ -525,6 +570,68 @@ const Issuance = {
     const what = { revocation: on ? "撤銷" : "取消撤銷", suspension: on ? "暫停" : "恢復" }[purpose];
     await Audit.append(rec.issuerOrg, what, `${s.certificationStandard ?? credType(rec.vc)} ${s.certificateNumber ?? s.name ?? ""}`);
     Store.save();
+  },
+};
+
+/* ---------- VC history on chain, chosen per credential when it is issued ---------- */
+// Status lists stay the default: free, and a verifier's lookup reveals little (one bit among 131,072). An issuer can
+// instead record a credential's issuance, suspension and revocation on Sepolia, with ERC-1056 attribute events
+// (cheap) or EAS attestations (readable on easscan): public, timestamped and append-only. The writing account is
+// the issuer's own: bound once with the account's signed consent and published in the issuer's did.json
+// (service DppLedgerAccount), which is how a verifier knows whose records count. Every event is one transaction
+// from that account, sent with MetaMask in the browser; the platform never holds an Ethereum key.
+const ChainStatus = {
+  kinds: { list: "狀態清單（預設，免費）", eas: "EAS attestation（每筆約 NT$27）", erc1056: "ERC-1056 事件（每筆約 NT$1.2）" },
+  accounts(orgId) { return Store.org(orgId).ledgerAccounts ?? []; },
+  account(orgId) { return this.accounts(orgId).at(-1)?.address ?? null; },
+  message: (orgId, address) => ledgerBindMessage(Store.org(orgId).did, address),
+  /* Publish an account for this org. signature: personal_sign of message(orgId, address) by that account */
+  async bind(orgId, address, signature) {
+    const e = requireEthers(), org = Store.org(orgId);
+    let addr, signer;
+    try {
+      addr = e.getAddress(address);
+      signer = e.verifyMessage(this.message(orgId, addr), signature);
+    } catch {
+      throw new Error("帳戶或簽章格式不對");
+    }
+    if (signer !== addr) throw new Error(`同意書不是 ${addr} 簽的（簽章者是 ${signer}）`);
+    if (this.accounts(orgId).some((a) => a.address === addr)) return org.ledgerAccounts.find((a) => a.address === addr);
+    const rec = { address: addr, signature, boundAt: nowIso() };
+    (org.ledgerAccounts ??= []).push(rec);
+    DidService.publish(org);
+    await Audit.append(orgId, "綁定鏈上帳戶", addr);
+    Store.save();
+    return rec;
+  },
+  /* Chain head when a credential is built: EAS log searches for it start there (tests replace this) */
+  async blockNumber() {
+    try {
+      const p = new (requireEthers().JsonRpcProvider)(ETHR.defaultRpc, ETHR.chainId, { staticNetwork: true });
+      try { return await p.getBlockNumber(); } finally { p.destroy(); }
+    } catch {
+      return undefined; // EAS.searchFrom is used instead
+    }
+  },
+  kind(vc) { const k = VcEngine.status.kind(vc); return k === "eas" || k === "erc1056" ? k : null; },
+  /* { issued, suspended, revoked, history }, read from the chain (throws when the RPC can't be reached) */
+  state(vc) { return VcEngine.status.onChain(vc); },
+  /* action: issued | suspended | reinstated | revoked. Sends the transaction with the wallet (MetaMask), then logs it */
+  async record(vcId, action, wallet, { onStep } = {}) {
+    const rec = Store.state.credentials[vcId];
+    if (!rec) throw new Error("找不到這張憑證");
+    const res = await VcEngine.status.record(rec.vc, wallet, action, { onStep });
+    await this.log(vcId, action, res.hash);
+    return res;
+  },
+  async log(vcId, action, tx, note = "") {
+    const rec = Store.state.credentials[vcId];
+    if (!rec || !LEDGER.labels[action]) throw new Error("找不到這張憑證或動作");
+    (rec.chainLog ??= []).push({ action, tx, at: nowIso() });
+    const s = rec.vc.credentialSubject;
+    await Audit.append(rec.issuerOrg, `鏈上${LEDGER.labels[action]}`, `${s.certificateNumber ?? s.name ?? credType(rec.vc)}（tx ${String(tx).slice(0, 10)}…${note}）`);
+    Store.save();
+    return rec.chainLog.at(-1);
   },
 };
 
@@ -596,16 +703,11 @@ const Passports = {
       certificates: p.draft.certIds.map((cid) => Store.state.credentials[cid]?.vc).filter(Boolean),
       status: () => StatusService.allocate(org.id, "revocation"),
     });
-    const signed = await DppEngine.signPassport(bundle, (doc) => Signer.sign(org.id, doc));
+    const signed = await DppEngine.signPassport(bundle, (doc) => Signer.sign(org.id, doc), (opts) => Signer.sdIssue(org.id, opts));
     const vc = signed.passport;
     Issuance.record(vc, "passport", org.id, null, { upi: p.upi });
-    // Restricted tiers are separate credentials, released only after the policy decision allows it
-    const sections = {};
-    for (const [tier, s] of Object.entries(signed.sections)) {
-      Issuance.record(s, "section", org.id, null, { upi: p.upi, tier });
-      sections[tier] = s.id;
-    }
-    p.versions.push({ version, vcId: vc.id, sections, signedAt: nowIso(), registrationId: reg.registrationId });
+    // Restricted fields: one SD-JWT VC; after the policy decision the platform discloses only the allowed tiers
+    p.versions.push({ version, vcId: vc.id, restricted: signed.restricted, signedAt: nowIso(), registrationId: reg.registrationId });
     p.state = "published";
     await Audit.append(org.id, "發布護照", `${model.name} ${item.serial} v${version}`);
     Store.save();
@@ -644,6 +746,7 @@ const Registry = {
 const Verify = {
   /* Returns { verdict: "valid" | "warning" | "invalid", checks: [{ key, label, status, detail, lines? }], linked: [] } */
   async credential(vc, { depth = 0 } = {}) {
+    if (typeof vc === "string") return this.sdJwt(vc);
     const checks = [];
     const add = (key, label, status, detail, lines) => checks.push({ key, label, status, detail, lines });
     if (!isPlainObject(vc)) return { verdict: "invalid", checks: [{ key: "format", label: "格式", status: "fail", detail: "不是 JSON 物件" }], linked: [] };
@@ -666,24 +769,11 @@ const Verify = {
     add("trust", "發證者在信任鏈上", t.ok ? "pass" : "fail",
       t.ok ? t.steps.map((s) => Store.orgByDid(s.did)?.name ?? s.did).join(" ← ") : t.reason);
 
-    // 3. Status lists
-    const entries = [].concat(vc.credentialStatus ?? []);
-    if (!entries.length) add("status", "沒有被撤銷或暫停", "warn", "沒有 credentialStatus，無法確認是否已被撤銷");
-    else {
-      let status = "pass", detail = "狀態清單查詢：有效";
-      for (const e of entries) {
-        const res = await this.statusEntry(vc, e);
-        if (res.status !== "pass" && status !== "fail") { status = res.status; detail = res.detail; }
-        else if (status === "pass") detail = res.detail;
-      }
-      add("status", "沒有被撤銷或暫停", status, detail);
-    }
+    // 3. Status lists (or the chain)
+    add("status", "沒有被撤銷或暫停", ...Object.values(await this.statusOf(vc)));
 
     // 4. Validity period
-    const now = Date.now(), from = Date.parse(vc.validFrom), until = Date.parse(vc.validUntil);
-    if (!isNaN(from) && now < from) add("validity", "在有效期內", "fail", `尚未生效（${vc.validFrom.slice(0, 10)} 起）`);
-    else if (!isNaN(until) && now > until) add("validity", "在有效期內", "fail", `已於 ${vc.validUntil.slice(0, 10)} 到期`);
-    else add("validity", "在有效期內", "pass", isNaN(until) ? "沒有到期日" : `有效至 ${vc.validUntil.slice(0, 10)}`);
+    add("validity", "在有效期內", ...Object.values(this.validity(vc.validFrom, vc.validUntil)));
 
     // Linked certificates (one level): found by id, checked against the digest the passport signed
     const linked = [];
@@ -700,7 +790,60 @@ const Verify = {
     return { verdict: fails ? "invalid" : warns ? "warning" : "valid", checks, linked };
   },
 
-  async statusEntry(vc, e) {
+  /* The same four questions for an SD-JWT VC. report: an existing sdJwtVerify / verifySdJwt result (presentations) */
+  async sdJwt(compact, { report: given } = {}) {
+    const checks = [];
+    const add = (key, label, status, detail, lines) => checks.push({ key, label, status, detail, lines });
+    const r = given ?? await sdJwtVerify(compact);
+    let p = r.payload;
+    if (!p) try { p = sdDecodeJwt(sdParts(compact).jwt).payload; } catch { p = null; }
+    add("signature", "簽章正確、揭露內容未被竄改", r.fails.length ? "fail" : r.warns.length ? "warn" : "pass",
+      r.fails[0] ?? r.warns[0] ?? `SD-JWT VC（EdDSA）：揭露 ${r.disclosed} 個欄位、${r.hidden} 個沒有揭露`, [...r.fails, ...r.warns, ...r.passes]);
+    if (!isPlainObject(p)) return { verdict: "invalid", checks, linked: [], format: "dc+sd-jwt" };
+    const t = await Trust.chain(p.iss, sdTypeOf(p.vct));
+    add("trust", "發證者在信任鏈上", t.ok ? "pass" : "fail", t.ok ? t.steps.map((s) => Store.orgByDid(s.did)?.name ?? s.did).join(" ← ") : t.reason);
+    add("status", "沒有被撤銷或暫停", ...Object.values(await this.statusOf(sdStatusView(p), { skipDigest: true })));
+    const iso = (sec) => (typeof sec === "number" ? new Date(sec * 1000).toISOString() : undefined);
+    add("validity", "在有效期內", ...Object.values(this.validity(iso(p.nbf), iso(p.exp))));
+    const fails = checks.some((c) => c.status === "fail"), warns = checks.some((c) => c.status === "warn");
+    return { verdict: fails ? "invalid" : warns ? "warning" : "valid", checks, linked: [], format: "dc+sd-jwt",
+      claims: r.claims ?? {}, disclosed: r.disclosed, hidden: r.hidden };
+  },
+
+  /* { status, detail } over all credentialStatus entries; the worst one wins */
+  async statusOf(vc, opts) {
+    const entries = [].concat(vc.credentialStatus ?? []);
+    if (!entries.length) return { status: "warn", detail: "沒有 credentialStatus，無法確認是否已被撤銷" };
+    let status = "pass", detail = "狀態清單查詢：有效";
+    for (const e of entries) {
+      const res = await this.statusEntry(vc, e, opts);
+      if (res.status !== "pass" && status !== "fail") { status = res.status; detail = res.detail; }
+      else if (status === "pass") detail = res.detail;
+    }
+    return { status, detail };
+  },
+  validity(validFrom, validUntil) {
+    const now = Date.now(), from = Date.parse(validFrom), until = Date.parse(validUntil);
+    if (!isNaN(from) && now < from) return { status: "fail", detail: `尚未生效（${validFrom.slice(0, 10)} 起）` };
+    if (!isNaN(until) && now > until) return { status: "fail", detail: `已於 ${validUntil.slice(0, 10)} 到期` };
+    return { status: "pass", detail: isNaN(until) ? "沒有到期日" : `有效至 ${validUntil.slice(0, 10)}` };
+  },
+
+  async statusEntry(vc, e, { skipDigest = false } = {}) {
+    // On-chain history (ERC-1056 / EAS): the shared handlers read the chain and check the issuer published the account
+    if (e?.type === LEDGER.statusType || e?.type === EAS.statusType) {
+      const name = e.type === EAS.statusType ? "EAS" : "ERC-1056";
+      const r = report();
+      try {
+        await STATUS_METHODS[e.type].check(r, vc, e, { skipDigest });
+      } catch (err) {
+        return { status: "warn", detail: `${name}：讀取鏈上狀態時出錯（${err.message}）` };
+      }
+      if (r.fails.length) return { status: "fail", detail: `${name}：${r.fails[0]}` };
+      if (r.warns.length) return { status: "warn", detail: `${name}：${r.warns[0]}` };
+      return { status: "pass", detail: `鏈上狀態（${name}）：有效` };
+    }
+    if (e?.type !== "BitstringStatusListEntry") return { status: "warn", detail: `不認得的狀態類型 ${e?.type}` };
     const listVc = Hosting.get(e.statusListCredential);
     if (!listVc) return { status: "warn", detail: `取不到狀態清單 ${e.statusListCredential}` };
     const pr = await verifyProof(listVc);
@@ -724,32 +867,53 @@ const POLICY = DppEngine.policy; // roles public / partner / government and the 
 const Access = {
   verifier: new Verifier(PLATFORM_ORIGIN, { ttlMs: 120000 }),
   request() { return this.verifier.createRequest(); },
-  // The holder's wallet signs a VP bound to the request (challenge + domain) with its authentication key
-  async present(holderOrgId, request, vcIds) {
+  /* The holder's wallet answers the request (challenge + domain) with its authentication key: a VP with whole credentials,
+     or (format "dc+sd-jwt") one credential's SD-JWT with only the claims in `disclose` revealed, plus a KB-JWT */
+  async present(holderOrgId, request, vcIds, { format = "vp", disclose = [] } = {}) {
+    if (format === "dc+sd-jwt") {
+      if (vcIds.length !== 1) throw new Error("SD-JWT 一次出示一張憑證");
+      const rec = Store.state.credentials[vcIds[0]];
+      if (!rec?.sdJwt || rec.holderOrg !== holderOrgId) throw new Error("錢包裡沒有這張憑證的 SD-JWT 版本");
+      return Signer.sdPresent(holderOrgId, rec.sdJwt, disclose, request);
+    }
     const holder = Store.org(holderOrgId);
     const vp = buildVp(holder.did, vcIds.map((id) => Store.state.credentials[id].vc));
     return Signer.sign(holderOrgId, vp, { proofPurpose: "authentication", challenge: request.challenge, domain: request.domain });
   },
-  /* Verify the VP, then the credentials' trust and status, then ask the policy which tiers this role may read */
-  async exchange(vp, upi) {
-    const r = await this.verifier.verify(vp);
-    const steps = [{ label: "VP 簽章、nonce、受眾", ok: !r.fails.length, detail: r.fails[0] ?? "持有人簽章正確，challenge 第一次使用，受眾是本平台" }];
+  /* Verify the presentation (VP or SD-JWT), then the credentials' trust and status, then ask the policy which tiers
+     this role may read; the passport's restricted SD-JWT comes back with exactly those tiers disclosed */
+  async exchange(presentation, upi) {
+    const sd = typeof presentation === "string";
+    const r = sd ? await this.verifier.verifySdJwt(presentation) : await this.verifier.verify(presentation);
+    const steps = [{ label: sd ? "SD-JWT 簽章、揭露、KB-JWT、nonce、受眾" : "VP 簽章、nonce、受眾", ok: !r.fails.length,
+      detail: r.fails[0] ?? (sd ? `持有人用 KB-JWT 回應這次的 challenge；揭露 ${r.disclosed} 個欄位，${r.hidden} 個沒有揭露`
+        : "持有人簽章正確，challenge 第一次使用，受眾是本平台") }];
     if (r.fails.length) return { ok: false, steps, errors: r.errors.map((e) => e.name), report: r };
+    const creds = sd
+      ? [{ type: sdTypeOf(r.payload.vct), issuer: r.payload.iss, check: () => Verify.sdJwt(presentation, { report: r }) }]
+      : presentation.verifiableCredential.map((vc) => ({ type: credType(vc), issuer: vc.issuer, check: () => Verify.credential(vc) }));
     let role = "public";
-    for (const vc of vp.verifiableCredential) {
-      const res = await Verify.credential(vc);
+    for (const c of creds) {
+      const res = await c.check();
       const ok = res.verdict !== "invalid";
-      steps.push({ label: `資格憑證 ${credType(vc)}`, ok, detail: ok ? `發證者可信、狀態有效（${Store.orgByDid(vc.issuer)?.name}）` : res.checks.find((c) => c.status === "fail").detail });
-      if (ok && POLICY.roles[credType(vc)]) role = POLICY.roles[credType(vc)];
+      steps.push({ label: `資格憑證 ${c.type}`, ok, detail: ok ? `發證者可信、狀態有效（${Store.orgByDid(c.issuer)?.name ?? c.issuer}）` : res.checks.find((x) => x.status === "fail").detail });
+      if (ok && POLICY.roles[c.type]) role = POLICY.roles[c.type];
+    }
+    if (sd) {
+      const seen = Object.entries(r.claims);
+      steps.push({ label: "選擇性揭露", ok: true, detail: seen.length
+        ? `平台只看到：${seen.map(([k, v]) => `${k}＝${typeof v === "object" ? JSON.stringify(v) : v}`).join("；")}`
+        : "沒有揭露任何欄位：只證明持有這類憑證" });
     }
     const tiers = POLICY.tiers[role];
     steps.push({ label: "授權決策（PDP）", ok: role !== "public", detail: `角色：${POLICY.names[role]}；可讀：${tiers.map((t) => TIERS[t]).join("、")}` });
     if (role === "public") return { ok: false, steps, errors: ["AccessDenied"] };
-    const p = Passports.ofItem(upi), v = Passports.latest(p);
-    const sections = tiers.filter((t) => v?.sections?.[t]).map((t) => Store.state.credentials[v.sections[t]].vc);
-    await Audit.append(Store.orgByDid(vp.holder)?.id ?? vp.holder, "讀取受限欄位", `${upi}（${tiers.filter((t) => t !== "public").join("、")}）`);
+    const v = Passports.latest(Passports.ofItem(upi));
+    const restricted = await DppEngine.disclose(v?.restricted, role);
+    const holder = sd ? r.payload.sub : presentation.holder;
+    await Audit.append(Store.orgByDid(holder)?.id ?? holder, "讀取受限欄位", `${upi}（${tiers.filter((t) => t !== "public").join("、")}）`);
     Store.save();
-    return { ok: true, steps, role, sections };
+    return { ok: true, steps, role, restricted, disclosed: await DppEngine.disclosed(restricted), presented: sd ? r.claims : null };
   },
 };
 
@@ -767,6 +931,35 @@ const Events = {
 VcEngine.events.on((event) => Events.record(event));
 
 /* ---------- Boot ---------- */
+/* State saved before selective disclosure (version 1): give held credentials their SD-JWT version and turn each
+   passport version's restricted-section VCs into the restricted SD-JWT, signed now with the issuers' active keys */
+async function migratePlatform() {
+  const S = Store.state;
+  if ((S.version ?? 1) >= 2) return false;
+  for (const rec of Object.values(S.credentials)) {
+    if ((rec.kind === "iso" || rec.kind === "repairer") && rec.holderOrg && !rec.sdJwt) {
+      try { rec.sdJwt = await Signer.sdJwt(rec.issuerOrg, rec.vc, rec.holderOrg); } catch (e) { console.warn("無法補上 SD-JWT：", e.message); }
+    }
+  }
+  for (const p of Object.values(S.passports)) {
+    for (const v of p.versions) {
+      if (v.restricted !== undefined) continue;
+      const parts = Object.entries(v.sections ?? {}).map(([tier, id]) => [tier, S.credentials[id]?.vc]).filter(([, vc]) => vc);
+      const orgId = S.models[S.items[p.upi].gtin].orgId;
+      const tiers = Object.fromEntries(parts.map(([t, vc]) => [t, Object.fromEntries(vc.credentialSubject.attributes.map(({ key, ...a }) => [key, a]))]));
+      v.restricted = parts.length ? await Signer.sdIssue(orgId, {
+        vct: VcEngine.sdJwt.vct("PassportRestrictedSection"), id: "urn:uuid:" + crypto.randomUUID(), holder: p.upi,
+        validFrom: S.credentials[v.vcId]?.vc.validFrom, claims: { passport: v.vcId, tiers },
+        frame: { tiers: Object.fromEntries(Object.entries(tiers).map(([t, o]) => [t, { _sd: Object.keys(o) }])) },
+        status: parts[0][1].credentialStatus,
+      }) : null;
+      delete v.sections;
+    }
+  }
+  S.version = 2;
+  return true;
+}
+
 async function bootPlatform(onProgress = () => {}) {
   if (!Store.load()) {
     Store.state = Store.fresh();
@@ -774,6 +967,7 @@ async function bootPlatform(onProgress = () => {}) {
     Store.save();
   } else {
     await KMS.unsealAll();
+    if (await migratePlatform()) Store.save();
   }
   DidService.publishAll();
   StatusService.publishAll();

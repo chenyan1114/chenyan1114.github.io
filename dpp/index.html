@@ -18,6 +18,7 @@
   button.primary { background: #2563eb; color: white; border-color: #2563eb; }
   code.did { word-break: break-all; background: #8882; padding: 4px 8px; border-radius: 6px; display: block; margin-top: 4px; }
   pre { background: #111; color: #e6edf3; padding: 16px; border-radius: 12px; overflow: auto; max-height: 480px; }
+  #vpOut { white-space: pre-wrap; overflow-wrap: anywhere; } /* SD-JWT presentations are one long line */
   .hint { opacity: 0.8; font-size: 0.9rem; }
   .badge { display: inline-block; background: #f59e0b; color: #111; font-weight: 700; font-size: 0.8rem; padding: 2px 10px; border-radius: 999px; margin-left: 8px; vertical-align: middle; }
   .badge.signed { background: #16a34a; color: white; }
@@ -281,6 +282,15 @@
         </select>
         <p><button class="primary" id="btnVpSign">🔏 產生並簽署 VP</button> <button id="btnVpCopy">複製</button> <button id="btnVpDownload">下載</button></p>
         <p class="hint" id="vpStatus"></p>
+        <details id="sdBox">
+          <summary>✂️ 選擇性揭露（SD-JWT VC）：只出示部分欄位</summary>
+          <p class="hint">VP 一定交出整張 VC。SD-JWT VC 把每個欄位換成雜湊摘要再簽名，欄位內容另外放在「揭露」裡；
+            持有人出示時只附上勾選欄位的揭露，驗證者算得出摘要、對得上簽名，沒勾的欄位只剩看不懂的摘要。發證者和持有人都要是 did:key 或 did:web（Ed25519）。</p>
+          <p><button id="btnSdIssue">✂️ 發證者把第 3 卡的 VC 也簽成 SD-JWT，交給持有人</button></p>
+          <div id="sdFields"></div>
+          <p><button class="primary" id="btnSdPresent">✂️ 只出示勾選的欄位（回應上面選的驗證者）</button></p>
+          <p class="hint" id="sdStatus"></p>
+        </details>
       </section>
       <section>
         <h3>🔎 驗證者</h3>
@@ -319,6 +329,9 @@
         <li>第二階段：驗證者發出一次性的 <code>challenge</code>（有期限）和自己的識別碼 <code>domain</code>，持有人把兩者放進 proof 一起簽。
           驗證者會拒絕：domain 不是自己（<code>AudienceMismatchError</code>）、不是自己發的 challenge（<code>ChallengeMismatchError</code>）、
           過期（<code>ChallengeExpiredError</code>）、用過（<code>ChallengeReusedError</code>）。</li>
+        <li>SD-JWT VC（IETF draft-ietf-oauth-sd-jwt-vc，歐盟數位錢包用的格式）：<code>JWT~揭露~…~KB-JWT</code>。每個揭露是 <code>[salt, 欄位名稱, 值]</code> 的 base64url，
+          JWT 裡只放它的 SHA-256 摘要（<code>_sd</code>）。持有人綁定用 <code>cnf.kid</code>（持有人 DID 的金鑰）；KB-JWT 由那把金鑰簽，內含驗證者的 <code>nonce</code>（challenge）、
+          <code>aud</code>（受眾）和 <code>sd_hash</code>（實際送出內容的雜湊），所以同樣會被 Audience／Challenge 錯誤擋下，事後增減揭露也會被發現。用的是官方函式庫 <code>@sd-jwt/sd-jwt-vc</code>。</li>
       </ul>
     </details>
   </div>
@@ -403,7 +416,7 @@
     <p id="dppMsg" class="hint"></p>
     <div id="dppFields"></div>
     <details id="dppOut" hidden>
-      <summary>護照 VC（公開）與分級欄位 VC</summary>
+      <summary>護照 VC（公開）與受限欄位 SD-JWT</summary>
       <pre id="dppVc"></pre>
     </details>
     <div id="dppResolver" hidden>
@@ -433,7 +446,8 @@
       <ul>
         <li>引擎在 <code>js/dpp-engine.js</code>（<code>DppEngine</code>），簽名與驗證交給 <code>js/vc-engine.js</code>（<code>VcEngine</code>）；平台原型用的是同一套。</li>
         <li>GS1 Digital Link：<code>/01/&lt;GTIN-14&gt;/21/&lt;序號&gt;</code> 是護照的查詢鍵，GTIN 會檢查 mod-10 檢查碼。</li>
-        <li>受限與機關欄位是另外的 VC（<code>PassportRestrictedSection</code>），只有角色夠的查詢者拿得到；
+        <li>受限與機關欄位簽成一張 SD-JWT VC（<code>PassportRestrictedSection</code>），每個欄位都能單獨揭露；resolver 依角色只附上可讀層級的揭露，
+          查詢者自己驗發證者的簽章，其他層級只看得到摘要。這張 SD-JWT 只支援 did:key／did:web 發證者。
           引用的 ISO 證書以 <code>relatedResource</code> 的 <code>digestSRI</code> 綁定，被換掉會驗出來。</li>
         <li>這裡的角色是模擬的；平台原型的「查詢維修資訊」示範真正的流程：維修商用錢包出示授權 VP，平台驗證後才給受限欄位。</li>
       </ul>
@@ -450,7 +464,7 @@
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <!-- GitHub Pages lets browsers cache files for 10 minutes; old JS mixed with new HTML after a deploy breaks the page, so always fetch fresh JS -->
 <script>
-  for (const f of ["vc.js", "did-key.js", "did-web.js", "status.js", "did-ethr.js", "vc-ledger.js", "eas.js", "vp.js", "vc-engine.js", "dpp-engine.js", "ui.js", "eudi.js", "dpp-ui.js"]) {
+  for (const f of ["vc.js", "did-key.js", "did-web.js", "status.js", "did-ethr.js", "vc-ledger.js", "eas.js", "vp.js", "sd-jwt.js", "vc-engine.js", "dpp-engine.js", "ui.js", "eudi.js", "dpp-ui.js"]) {
     const s = document.createElement("script");
     s.src = `./js/${f}?t=${Date.now()}`;
     s.async = false; // injected scripts are async by default; false keeps execution order

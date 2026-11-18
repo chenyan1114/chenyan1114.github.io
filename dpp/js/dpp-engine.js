@@ -2,8 +2,9 @@
    Follows the architecture in DPP_系統架構圖.pptx:
      ERP / documents ──① strategy adapters──▶ ② field mapping table ──▶ DPP JSON keyed by the GS1 path
      Resolver: by the requester's role (Public / Partners / Government) and Accept / User-Agent, return HTML or JSON
-   Passports are W3C VCs built and checked by VcEngine (vc-engine.js): a public passport credential plus one
-   credential per restricted tier, linked certificates by id + digestSRI. Field tiers and required fields follow
+   A passport is a public W3C VC (VcEngine, vc-engine.js; linked certificates by id + digestSRI) plus one SD-JWT VC
+   holding every restricted field as its own selectively disclosable claim: the resolver discloses only the tiers the
+   requester's role may read, and the requester checks them against the issuer's signature. Field tiers and required fields follow
    the ESPR idea of "information requirements per product group" (the real delegated acts are not out yet;
    the battery fields follow the Battery Regulation's passport list in spirit). */
 "use strict";
@@ -141,7 +142,8 @@ const DppEngine = {
 
   /* ---------- passports as VCs ---------- */
   /* Unsigned credentials for one passport version. product: { gtin, serial, name, category, manufacturer: { id, name },
-     facility?, madeOn?, upi? }; certificates: VCs to link (digestSRI); status(tier): credentialStatus for each credential */
+     facility?, madeOn?, upi? }; certificates: VCs to link (digestSRI); status(part): credentialStatus for "public" (the
+     passport VC) and "restricted" (the SD-JWT). restricted = sdJwtIssue options, or null when no field is restricted */
   async buildPassport({ product, attributes, issuer, version = 1, registrationId, certificates = [], status, resolverHost } = {}) {
     const check = this.validate(product.category, attributes);
     if (!check.ok) throw new Error(check.problems.join("；"));
@@ -168,26 +170,31 @@ const DppEngine = {
       related: await Promise.all(certificates.map((c) => VcEngine.digestSRI(c))),
       status: await status?.("public"),
     });
-    // Restricted tiers are separate credentials, released only after the resolver's policy allows it
-    const sections = {};
-    for (const tier of ["restricted", "authority"]) {
+    // Restricted fields: one SD-JWT VC, each field a disclosable claim under tiers.<tier>.<key>
+    const tiers = {}, frame = { tiers: {} };
+    for (const tier of this.restrictedTiers) {
       const attrs = pick(tier);
       if (!attrs.length) continue;
-      sections[tier] = VcEngine.credential({
-        type: "PassportRestrictedSection",
-        issuer,
-        subject: { id: upi, tier, passport: passport.id, attributes: attrs },
-        status: await status?.(tier),
-      });
+      tiers[tier] = Object.fromEntries(attrs.map(({ key, ...a }) => [key, a]));
+      frame.tiers[tier] = { _sd: attrs.map((a) => a.key) };
     }
-    return { upi, passport, sections };
+    const restricted = Object.keys(tiers).length ? {
+      vct: VcEngine.sdJwt.vct("PassportRestrictedSection"),
+      id: "urn:uuid:" + crypto.randomUUID(),
+      holder: upi, // sub: the product; the platform discloses on the requester's behalf, so there is no holder key
+      validFrom: passport.validFrom,
+      claims: { passport: passport.id, tiers },
+      frame,
+      status: await status?.("restricted"),
+    } : null;
+    return { upi, passport, restricted };
   },
-  /* sign(doc) → signed doc: VcEngine.sign with keys on the demo page, the platform's KMS signer on the platform */
-  async signPassport(bundle, sign) {
+  restrictedTiers: ["restricted", "authority"],
+  /* sign(doc) → signed VC and sdIssue(options) → SD-JWT: VcEngine with keys on the demo page, the KMS signer on the platform */
+  async signPassport(bundle, sign, sdIssue) {
     const passport = await sign(bundle.passport);
-    const sections = {};
-    for (const [tier, s] of Object.entries(bundle.sections)) sections[tier] = await sign(s);
-    return { ...bundle, passport, sections };
+    const restricted = bundle.restricted ? await sdIssue(bundle.restricted) : null;
+    return { ...bundle, passport, restricted };
   },
   /* The passport's own checks (VcEngine.verify) plus every linked certificate: found, digest matches, and verifies */
   async verifyPassport(vc, { certificates = {}, verify = (x) => VcEngine.verify(x) } = {}) {
@@ -228,13 +235,28 @@ const DppEngine = {
     }
     return /mozilla|safari|chrome/i.test(userAgent) ? "text/html" : "application/json";
   },
-  /* What a role may see, grouped by section, merged from the passport and the sections it is allowed */
-  view(passport, sections = {}, role = "public") {
+  /* The restricted SD-JWT with only the tiers this role may read disclosed (null when the role gets none) */
+  async disclose(restricted, role = "public") {
+    const tiers = (this.policy.tiers[role] ?? this.policy.tiers.public).filter((t) => t !== "public");
+    if (!restricted || !tiers.length) return null;
+    const { disclosable } = await VcEngine.sdJwt.claims(restricted);
+    return VcEngine.sdJwt.present(restricted, disclosable.map((d) => d.path).filter((p) => tiers.some((t) => p.startsWith(`tiers.${t}.`))));
+  },
+  /* Disclosed restricted fields as attribute rows per tier: { restricted: [{ key, label, value, unit }], authority: [...] } */
+  async disclosed(presented) {
+    if (!presented) return {};
+    const { claims } = await VcEngine.sdJwt.claims(presented);
+    // A tier with nothing disclosed still shows up as an empty object (only its digests were signed): leave it out
+    return Object.fromEntries(Object.entries(claims.tiers ?? {}).filter(([, o]) => Object.keys(o).length)
+      .map(([t, o]) => [t, Object.entries(o).map(([key, a]) => ({ key, ...a }))]));
+  },
+  /* What a role may see, grouped by section: the passport's public fields plus the disclosed tiers ({ tier: rows }) */
+  view(passport, disclosed = {}, role = "public") {
     const tiers = this.policy.tiers[role] ?? this.policy.tiers.public;
     const s = passport.credentialSubject;
     const fields = Object.fromEntries((this.categories[s.category] ? this.fieldsOf(s.category) : []).map((f) => [f.key, f]));
     const items = [...s.attributes.map((a) => ({ ...a, tier: "public" })),
-      ...tiers.filter((t) => t !== "public" && sections[t]).flatMap((t) => sections[t].credentialSubject.attributes.map((a) => ({ ...a, tier: t })))];
+      ...tiers.filter((t) => t !== "public" && disclosed[t]).flatMap((t) => disclosed[t].map((a) => ({ ...a, tier: t })))];
     const groups = {};
     for (const it of items) {
       const sec = fields[it.key]?.section ?? "other";
@@ -243,14 +265,15 @@ const DppEngine = {
     const { attributes, ...product } = s;
     return { role, roleName: this.policy.names[role], tiers, product, issuer: passport.issuer, groups: Object.values(groups) };
   },
-  /* One request to the resolver: { passport, sections } is the stored bundle for the GS1 path */
-  resolve({ passport, sections = {} }, { role = "public", accept = "", userAgent = "" } = {}) {
+  /* One request to the resolver: { passport, restricted } is the stored bundle for the GS1 path. JSON carries the
+     disclosed SD-JWT itself, so a system checks the issuer's signature on every restricted field it receives. */
+  async resolve({ passport, restricted = null }, { role = "public", accept = "", userAgent = "" } = {}) {
     const tiers = this.policy.tiers[role] ?? this.policy.tiers.public;
     const contentType = this.negotiate(accept, userAgent);
-    const allowed = tiers.filter((t) => t !== "public" && sections[t]).map((t) => sections[t]);
+    const presented = await this.disclose(restricted, role);
     const body = contentType === "text/html"
-      ? this.renderHtml(this.view(passport, sections, role))
-      : { role, tiers, passport, sections: allowed };
+      ? this.renderHtml(this.view(passport, await this.disclosed(presented), role))
+      : { role, tiers, passport, restricted: presented };
     return { status: 200, contentType, role, tiers, body };
   },
   renderHtml(v) {

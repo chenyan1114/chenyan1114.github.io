@@ -12,7 +12,9 @@ function onEl(el, handler) {
     try { await handler(); } finally { el.disabled = false; }
   });
 }
-const on = (id, handler) => onEl($(id), handler);
+// A missing element means a cached older index.html next to newer scripts (Pages caches HTML for 10 minutes):
+// skip that button instead of stopping the whole script
+const on = (id, handler) => ($(id) ? onEl($(id), handler) : console.warn(`找不到 #${id}：頁面可能是舊版快取，請重新整理`));
 
 function showStatus(id, cls, text) {
   $(id).className = cls;
@@ -581,8 +583,14 @@ on("btnVpSign", async () => {
   }
 });
 
-/* The <pre> holds the current VP, like vcOut does for the VC; before signing it holds a hint */
-const currentVp = () => { try { return JSON.parse($("vpOut").textContent); } catch { return null; } };
+/* The <pre> holds the current presentation, like vcOut does for the VC: a VP (JSON) or an SD-JWT presentation
+   (JWT~disclosures~KB-JWT); before signing it holds a hint */
+const currentVp = () => {
+  const text = $("vpOut").textContent.trim();
+  if (/^ey[\w-]+\.[\w-]+\.[\w-]+~/.test(text)) return text;
+  try { return JSON.parse(text); } catch { return null; }
+};
+const isSdJwt = (p) => typeof p === "string";
 
 on("btnVpCopy", async () => {
   if (!currentVp()) return void ($("vpStatus").textContent = "還沒有 VP：先按「產生並簽署 VP」。");
@@ -595,7 +603,7 @@ on("btnVpCopy", async () => {
 });
 on("btnVpDownload", () => {
   if (!currentVp()) return void ($("vpStatus").textContent = "還沒有 VP：先按「產生並簽署 VP」。");
-  downloadText($("vpOut").textContent, "vp.json");
+  downloadText($("vpOut").textContent, isSdJwt(currentVp()) ? "presentation.sd-jwt.txt" : "vp.json");
 });
 
 for (const [key, { name, v }] of Object.entries(verifiers)) {
@@ -611,7 +619,11 @@ for (const [key, { name, v }] of Object.entries(verifiers)) {
     const vp = currentVp();
     if (!vp) return renderReport({ fails: ["請先產生並簽署一份 VP"], warns: [], passes: [], infos: [] }, result);
     result.textContent = `${name}驗證中…`;
-    renderReport(await v.verify(vp, { rpcUrl: $("inRpc").value.trim() || undefined }), result);
+    const rpcUrl = $("inRpc").value.trim() || undefined;
+    if (!isSdJwt(vp)) return renderReport(await v.verify(vp, { rpcUrl }), result);
+    const r = await VcEngine.sdJwt.finish(await v.verifySdJwt(vp), { rpcUrl });
+    if (r.claims) r.infos.unshift(`${name}看到的欄位：${Object.entries(r.claims).map(([k, x]) => `${SD_LABELS[k] ?? k}＝${x}`).join("、") || "（沒有）"}；${r.hidden} 個欄位沒有揭露`);
+    renderReport(r, result);
   });
 }
 
@@ -631,5 +643,63 @@ on("btnVpStatic", async () => {
   const vp = currentVp();
   if (!vp) return renderReport({ fails: ["請先產生並簽署一份 VP"], warns: [], passes: [], infos: [] }, $("vpStaticResult"));
   $("vpStaticResult").textContent = "驗證中…";
-  renderReport(await VcEngine.verifyPresentation(vp, { rpcUrl: $("inRpc").value.trim() || undefined }), $("vpStaticResult"));
+  const rpcUrl = $("inRpc").value.trim() || undefined;
+  renderReport(isSdJwt(vp) ? await VcEngine.sdJwt.verify(vp, { rpcUrl }) : await VcEngine.verifyPresentation(vp, { rpcUrl }), $("vpStaticResult"));
+});
+
+/* ---------- 4b. Selective disclosure: the same credential as an SD-JWT VC ---------- */
+const SD_LABELS = { certificationStandard: "標準", certificateNumber: "證書編號", scope: "範圍", name: "持有人名稱" };
+let holderSd = null; // the holder's SD-JWT (every disclosure); one at a time
+
+async function renderSdFields() {
+  const box = $("sdFields");
+  box.replaceChildren();
+  if (!holderSd) return;
+  const { disclosable } = await VcEngine.sdJwt.claims(holderSd);
+  const list = document.createElement("ul");
+  list.className = "wallet";
+  for (const { path, value } of disclosable) {
+    const li = document.createElement("li");
+    const box2 = document.createElement("input");
+    box2.type = "checkbox";
+    box2.value = path;
+    box2.checked = path === "certificationStandard" || path === "scope";
+    const text = document.createElement("div");
+    text.textContent = `${SD_LABELS[path] ?? path}：${value}`;
+    li.append(box2, text);
+    list.append(li);
+  }
+  box.append(list);
+}
+
+on("btnSdIssue", async () => {
+  try {
+    const vc = JSON.parse($("vcOut").textContent);
+    if (vc.proof === undefined) throw new Error("第 3 卡的 VC 還沒簽名");
+    if (issuerKeys?.cryptosuite !== "eddsa-jcs-2022") throw new Error("SD-JWT 示範只支援 did:key／did:web 發證者（Ed25519）");
+    if (holderKeys?.cryptosuite !== "eddsa-jcs-2022") throw new Error("持有人要是 did:key 或 did:web，KB-JWT 才能用 Ed25519 簽");
+    if (vc.credentialSubject?.id !== holderKeys.did) throw new Error("這張 VC 不是發給目前的持有人");
+    const holderKid = holderKeys.verificationMethod ?? holderKeys.did + "#" + SUITES[holderKeys.cryptosuite].fragment(holderKeys.did);
+    holderSd = await VcEngine.sdJwt.fromVc(vc, issuerKeys, { holderKid });
+    await renderSdFields();
+    $("sdStatus").textContent = `✓ 持有人收到 SD-JWT（${holderSd.length} 字元，${holderSd.split("~").length - 2} 個揭露）。勾選要給驗證者看的欄位。`;
+  } catch (e) {
+    $("sdStatus").textContent = "無法簽發：" + (e instanceof SyntaxError ? "第 3 卡還沒有 VC" : e.message);
+  }
+});
+
+on("btnSdPresent", async () => {
+  try {
+    if (!holderSd) throw new Error("請先讓發證者簽出 SD-JWT");
+    const mode = $("vpMode").value;
+    if (mode === "static") throw new Error("SD-JWT 的 KB-JWT 一定要回應驗證者的請求：把上面的「出示方式」改成海關或零售商");
+    const request = verifiers[mode].request;
+    if (!request) throw new Error(`請先讓${verifiers[mode].name}「📨 發出請求」`);
+    const paths = [...document.querySelectorAll("#sdFields input:checked")].map((b) => b.value);
+    const pres = await VcEngine.sdJwt.present(holderSd, paths, { holderKeys, request });
+    $("vpOut").textContent = pres;
+    $("sdStatus").textContent = `✓ 已出示 ${paths.length} 個欄位（${paths.map((p) => SD_LABELS[p] ?? p).join("、") || "沒有"}），KB-JWT 綁定${verifiers[mode].name}的 challenge。按「提交」給${verifiers[mode].name}驗證。`;
+  } catch (e) {
+    $("sdStatus").textContent = "出示失敗：" + e.message;
+  }
 });

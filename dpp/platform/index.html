@@ -141,6 +141,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid color-mix(in srgb
 .narrow-form { max-width: 560px; }
 .form-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 16px; }
 .checks-list { display: grid; gap: 6px; margin-bottom: 10px; }
+.checks-list.sub { margin: 6px 0 4px 28px; }
 .check { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 8px; font-size: 14px; cursor: pointer; }
 .check input { width: auto; }
 .check span:first-of-type { flex: 1; }
@@ -298,7 +299,7 @@ body.bare .view { max-width: 640px; margin: 0 auto; padding-top: 0; }
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <!-- Shared crypto from the demo (../js), then the platform; fresh copies every load, as on the demo page -->
 <script>
-  for (const f of ["../js/vc.js", "../js/did-key.js", "../js/did-web.js", "../js/status.js", "../js/did-ethr.js", "../js/vc-ledger.js", "../js/eas.js", "../js/vp.js", "../js/vc-engine.js", "../js/dpp-engine.js",
+  for (const f of ["../js/vc.js", "../js/did-key.js", "../js/did-web.js", "../js/status.js", "../js/did-ethr.js", "../js/vc-ledger.js", "../js/eas.js", "../js/vp.js", "../js/sd-jwt.js", "../js/vc-engine.js", "../js/dpp-engine.js",
                    "./js/services.js", "./js/seed.js", "./js/remote.js", "./js/views.js", "./js/app.js"]) {
     const s = document.createElement("script");
     s.src = `${f}?t=${Date.now()}`;

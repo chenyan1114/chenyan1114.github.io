@@ -3,7 +3,8 @@
             that the presenter controls the holder DID and that every VC was issued to that holder.
    Phase 2: a Verifier issues a Presentation Request (challenge + its own identifier). The holder puts both into
             the proof as `challenge` and `domain` and signs again; the verifier rejects a VP meant for someone
-            else, an unknown/expired challenge, or a challenge that was already used (replay). */
+            else, an unknown/expired challenge, or a challenge that was already used (replay).
+   verifySdJwt applies the same binding to an SD-JWT VC presentation (sd-jwt.js), whose KB-JWT carries aud + nonce. */
 "use strict";
 
 class AudienceMismatchError extends Error { constructor(m) { super(m); this.name = "AudienceMismatchError"; } }
@@ -78,23 +79,34 @@ class Verifier {
      Binding failures are also returned as typed errors in r.errors (e.g. AudienceMismatchError). */
   async verify(vp, opts) {
     const r = await verifyVp(vp, opts);
-    r.errors = [];
-    const fail = (err) => { r.errors.push(err); r.fails.push(`${err.name}：${err.message}`); };
     const proof = isPlainObject(vp?.proof) ? vp.proof : {};
-    if (proof.domain !== this.id) {
-      fail(new AudienceMismatchError(proof.domain === undefined
-        ? `VP 沒有指定受眾（domain），不能證明是出示給 ${this.id} 的`
-        : `這份 VP 是出示給 ${proof.domain} 的，不是給我（${this.id}）`));
+    return this.bind(r, proof.domain, proof.challenge, "VP");
+  }
+
+  /* The same request binding for an SD-JWT VC presentation: the KB-JWT's aud and nonce play domain and challenge */
+  async verifySdJwt(presentation, opts) {
+    const r = await sdJwtVerify(presentation, { ...opts, kb: true });
+    return this.bind(r, r.kbPayload?.aud, r.kbPayload?.nonce, "出示內容");
+  }
+
+  bind(r, domain, challenge, what) {
+    r.errors = [];
+    const [a, b] = /^[A-Za-z]/.test(what) ? [what + " ", ` ${what} `] : [what, what]; // spacing around Latin words
+    const fail = (err) => { r.errors.push(err); r.fails.push(`${err.name}：${err.message}`); };
+    if (domain !== this.id) {
+      fail(new AudienceMismatchError(domain === undefined
+        ? `${a}沒有指定受眾（domain），不能證明是出示給 ${this.id} 的`
+        : `這份${b}是出示給 ${domain} 的，不是給我（${this.id}）`));
     } else {
       r.passes.push(`受眾正確：domain = ${this.id}`);
     }
-    const entry = this.challenges.get(proof.challenge);
+    const entry = this.challenges.get(challenge);
     if (!entry) {
-      fail(new ChallengeMismatchError(proof.challenge === undefined
-        ? "VP 沒有 challenge：只回應我發出的請求才能證明是現在出示、不是舊的"
+      fail(new ChallengeMismatchError(challenge === undefined
+        ? `${a}沒有 challenge：只回應我發出的請求才能證明是現在出示、不是舊的`
         : "challenge 不是我發出的（可能是偽造，或回應了別人的請求）"));
     } else if (entry.used) {
-      fail(new ChallengeReusedError("這個 challenge 已經用過：同一份 VP 被重複提交（重放攻擊）"));
+      fail(new ChallengeReusedError(`這個 challenge 已經用過：同一份${b}被重複提交（重放攻擊）`));
     } else if (this.now() > entry.expiresAt) {
       fail(new ChallengeExpiredError(`challenge 已在 ${new Date(entry.expiresAt).toLocaleTimeString()} 過期`));
     } else {

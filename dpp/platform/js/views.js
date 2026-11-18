@@ -11,7 +11,7 @@ const html = (strings, ...vals) => raw(strings.reduce((out, s, i) => out + s + (
 
 const ACTIONS = {}; // data-act="name" → async (el, ev)
 const FORMS = {};   // data-form="name" → async (form, data)
-const UI = { access: null, tamper: null, rewrite: null, anchorCheck: null, rollback: null, wallet: null, verifyInput: "", secret: null }; // per-session page state
+const UI = { access: null, tamper: null, rewrite: null, anchorCheck: null, rollback: null, wallet: null, verifyInput: "", secret: null, sd: {} }; // per-session page state
 
 const me = () => Store.org(Store.state.ui.org);
 const dateFmt = (iso) => (iso ? new Date(iso).toLocaleString("zh-TW", { hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—");
@@ -27,7 +27,15 @@ const CHIPS = {
   draft: ["草稿", "muted"], published: ["已發布", "ok"], retired: ["已退役", "muted"],
   valid: ["可信", "ok"], warning: ["需注意", "warn"], invalid: ["不可信", "bad"],
   pass: ["通過", "ok"], warn: ["注意", "warn"], fail: ["失敗", "bad"],
+  chain: ["鏈上紀錄", "muted"], unregistered: ["鏈上尚未登記", "warn"],
 };
+// Claim names of the qualification credentials, for the selective-disclosure checkboxes
+const CLAIM_LABELS = { name: "名稱", authorizedBy: "授權品牌", scope: "範圍", certificationStandard: "標準", certificateNumber: "證書編號", site: "場址" };
+const shortAddr = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+// An SD-JWT shown one part per line: <JWT>~ <disclosure>~ … ~<KB-JWT>
+const sdBlock = (compact, summary) => html`<details class="json"><summary>${summary}</summary><pre>${String(compact).split("~").join("~\n")}</pre></details>`;
+// A verification slot for an SD-JWT that isn't in Store.state.credentials (kept in UI.sd under `key`)
+const sdSlot = (key, compact) => { UI.sd[key] = compact; return html`<div class="verify-slot" data-verify-sd="${key}" data-compact="1"><div class="loading">驗證中…</div></div>`; };
 const chip = (key, text) => html`<span class="chip ${CHIPS[key]?.[1] ?? "muted"}">${text ?? CHIPS[key]?.[0] ?? key}</span>`;
 const tierChip = (t) => html`<span class="chip tier-${t}">${TIERS[t]}</span>`;
 
@@ -79,14 +87,36 @@ function verdictView(res, { compact = false } = {}) {
 const verifySlot = (vcId, compact) => html`<div class="verify-slot" data-verify="${vcId}"${compact ? raw(' data-compact="1"') : ""}><div class="loading">驗證中…</div></div>`;
 
 async function hydrateVerify(root) {
-  for (const el of root.querySelectorAll("[data-verify]")) {
-    const vc = Store.state.credentials[el.dataset.verify]?.vc;
+  for (const el of root.querySelectorAll("[data-verify], [data-verify-sd]")) {
+    const vc = el.dataset.verifySd ? UI.sd[el.dataset.verifySd] : Store.state.credentials[el.dataset.verify]?.vc;
     try {
       el.innerHTML = vc ? verdictView(await Verify.credential(vc), { compact: !!el.dataset.compact }).s : empty("找不到這份憑證").s;
     } catch (e) {
       el.innerHTML = html`<p class="err">驗證時發生錯誤：${e.message}</p>`.s;
     }
   }
+  for (const el of root.querySelectorAll("[data-chain]")) await hydrateChain(el);
+}
+
+/* A credential whose status lives on chain: read its history, show the state and (for the issuer) the next actions */
+async function hydrateChain(el) {
+  const rec = Store.state.credentials[el.dataset.chain];
+  if (!rec) return;
+  const kind = ChainStatus.kind(rec.vc) === "eas" ? "EAS" : "ERC-1056";
+  let st;
+  try {
+    st = await ChainStatus.state(rec.vc);
+  } catch (e) {
+    el.innerHTML = html`${chip("warn", "讀不到鏈")} <span class="muted">${kind}：${e.shortMessage ?? e.message}</span>`.s;
+    return;
+  }
+  const state = st.revoked ? "revoked" : st.suspended ? "suspended" : st.issued ? "active" : "unregistered";
+  const id = rec.vc.id;
+  const btn = (action, label) => html`<button type="button" class="btn sm" data-act="chainRecord" data-id="${id}" data-action="${action}">${label}</button>`;
+  const revoke = dangerBtn("chainRecord", "撤銷", "確定在鏈上撤銷？無法恢復", { id, action: "revoked" });
+  const actions = el.dataset.issuer !== "1" ? "" : state === "unregistered" ? btn("issued", "⛓ 登記簽發")
+    : state === "active" ? html`${btn("suspended", "暫停")}${revoke}` : state === "suspended" ? html`${btn("reinstated", "恢復")}${revoke}` : "";
+  el.innerHTML = html`${chip(state)} <span class="muted">${kind}，鏈上 ${st.history.length} 筆紀錄</span> ${actions}`.s;
 }
 
 /* ---------- Shared pages ---------- */
@@ -212,7 +242,7 @@ async function pagePassport({ id }) {
       <div>
         <form class="card" data-form="draft" data-id="${p.id}" id="draftForm">
           <div class="card-head"><h2>護照欄位</h2><button type="button" class="btn sm" data-act="addAttr">新增欄位</button></div>
-          <p class="note">「公開」任何人掃碼都看得到；「受限」只給出示授權維修商憑證的人；「機關」只給主管機關。</p>
+          <p class="note">「公開」任何人掃碼都看得到；「受限」只給出示授權維修商憑證的人；「機關」只給主管機關。受限和機關欄位簽成一張 SD-JWT，平台依角色只揭露可讀的層級。</p>
           <div class="table-wrap"><table class="data edit"><thead><tr><th>欄位</th><th>值</th><th>單位</th><th>存取層級</th><th></th></tr></thead>
           <tbody id="attrRows">${p.draft.attributes.map((a, i) => attrRow(a, i))}</tbody></table></div>
           <h2 class="mt">引用的證書</h2>
@@ -234,7 +264,7 @@ async function pagePassport({ id }) {
             : html`正式標籤印的是 ${mono(p.upi)}。這個示範 QR 指向本頁的公開頁；資料存在這台瀏覽器裡，換一支手機掃會找不到，用伺服器版（npm run platform-server）才行。`}</p></section>` : ""}
         <section class="card"><h2>版本</h2>
           ${p.versions.length ? html`<ol class="versions">${p.versions.slice().reverse().map((ver) => html`<li><b>v${ver.version}</b><span class="muted">${dateFmt(ver.signedAt)}</span>
-            ${jsonBlock(Store.state.credentials[ver.vcId].vc, "護照 VC")}${Object.entries(ver.sections).map(([t, sid]) => jsonBlock(Store.state.credentials[sid].vc, `${TIERS[t]}欄位 VC`))}</li>`)}</ol>` : empty("發布後，每個版本都會保留在這裡。")}
+            ${jsonBlock(Store.state.credentials[ver.vcId].vc, "護照 VC")}${ver.restricted ? sdBlock(ver.restricted, "受限欄位 SD-JWT（每個欄位可單獨揭露）") : ""}</li>`)}</ol>` : empty("發布後，每個版本都會保留在這裡。")}
         </section>
       </aside>
     </div>`;
@@ -272,10 +302,12 @@ async function pageHeldCerts() {
 }
 function certCard(c, { holder = false, issuer = false } = {}) {
   const s = c.vc.credentialSubject, st = Issuance.statusOf(c.vc), n = Passports.affectedBy(c.vc.id).length;
+  const onChain = st === "chain";
   return html`<section class="card cert">
     <div class="card-head"><div><span class="eyebrow">${s.certificationStandard}</span><h2>${s.certificateNumber}</h2></div>${chip(st)}</div>
     ${kv([["範圍", s.scope], holder ? ["驗證機構", orgName(c.vc.issuer)] : ["持有者", s.name], ["到期", dayFmt(c.vc.validUntil)], ["引用的護照", n ? `${n} 本` : "—"]])}
-    ${issuer ? html`<div class="row-actions">
+    ${onChain ? html`<div class="row-actions" data-chain="${c.vc.id}" data-issuer="${issuer ? "1" : "0"}">讀取鏈上狀態…</div>` : ""}
+    ${issuer && !onChain ? html`<div class="row-actions">
       ${st === "suspended" ? html`<button class="btn sm" data-act="certStatus" data-id="${c.vc.id}" data-purpose="suspension" data-on="0">恢復</button>`
         : st === "active" ? html`<button class="btn sm" data-act="certStatus" data-id="${c.vc.id}" data-purpose="suspension" data-on="1">暫停</button>` : ""}
       ${st !== "revoked" ? dangerBtn("certStatus", "撤銷", "確定撤銷？無法恢復", { id: c.vc.id, purpose: "revocation", on: "1" }) : ""}
@@ -294,16 +326,74 @@ async function pageRepairers() {
     <div class="cols wide-left">
       <div class="table-wrap card flush"><table class="data"><thead><tr><th>維修商</th><th>範圍</th><th>到期</th><th>狀態</th><th></th></tr></thead><tbody>
       ${issued.map((c) => { const st = Issuance.statusOf(c.vc); return html`<tr><td>${c.vc.credentialSubject.name}<br>${mono(c.vc.credentialSubject.id)}</td><td>${c.vc.credentialSubject.scope}</td>
-        <td>${dayFmt(c.vc.validUntil)}</td><td>${chip(st)}</td><td class="right">${st === "active" ? dangerBtn("certStatus", "撤銷", "確定撤銷授權？", { id: c.vc.id, purpose: "revocation", on: "1" }) : ""}</td></tr>`; })}
+        <td>${dayFmt(c.vc.validUntil)}</td>${st === "chain" ? html`<td colspan="2" data-chain="${c.vc.id}" data-issuer="1">讀取鏈上狀態…</td>`
+          : html`<td>${chip(st)}</td><td class="right">${st === "active" ? dangerBtn("certStatus", "撤銷", "確定撤銷授權？", { id: c.vc.id, purpose: "revocation", on: "1" }) : ""}</td>`}</tr>`; })}
       </tbody></table></div>
-      <form class="card form" data-form="issueRepairer"><h2>新增授權</h2>
-        <label for="ir-org">維修商</label><select id="ir-org" name="org">${repairers.map((o) => html`<option value="${o.id}">${o.name}</option>`)}</select>
-        <label for="ir-scope">授權範圍</label><input id="ir-scope" name="scope" value="全系列產品">
-        <button class="btn primary">簽發授權憑證</button>
-      </form>
+      <div>
+        <form class="card form" data-form="issueRepairer"><h2>新增授權</h2>
+          <label for="ir-org">維修商</label><select id="ir-org" name="org">${repairers.map((o) => html`<option value="${o.id}">${o.name}</option>`)}</select>
+          <label for="ir-scope">授權範圍</label><input id="ir-scope" name="scope" value="全系列產品">
+          ${ledgerField("ir-ledger")}
+          <button class="btn primary">簽發授權憑證</button>
+        </form>
+        ${ledgerAccountCard()}
+      </div>
     </div>`;
 }
-FORMS.issueRepairer = async (f, d) => { await Issuance.issueRepairer(me().id, d.org, { scope: d.scope }); toast("已簽發授權維修商憑證"); render(); };
+FORMS.issueRepairer = async (f, d) => {
+  const vc = await Issuance.issueRepairer(me().id, d.org, { scope: d.scope, ledger: d.ledger });
+  toast("已簽發授權維修商憑證（錢包同時收到 SD-JWT 版本）");
+  if (d.ledger && d.ledger !== "list") await recordIssued(vc);
+  render();
+};
+
+/* ---------- On-chain status (optional per credential) ---------- */
+// The issue forms' choice: status lists (default) or the chain, which needs a bound account first
+function ledgerField(id) {
+  const acct = ChainStatus.account(me().id);
+  return html`<label for="${id}">狀態紀錄方式</label>
+    <select id="${id}" name="ledger">${Object.entries(ChainStatus.kinds).map(([k, t]) => html`<option value="${k}" ${k !== "list" && !acct ? "disabled" : ""}>${t}</option>`)}</select>
+    <p class="note">${acct ? html`選上鏈時，簽發、暫停、恢復、撤銷都由 ${mono(shortAddr(acct))} 在 Sepolia 送一筆交易（你在 MetaMask 確認）；狀態清單免費、不公開誰被撤銷。`
+      : "要上鏈，先在下方綁定本機構的以太坊帳戶。"}</p>`;
+}
+function ledgerAccountCard() {
+  const accts = ChainStatus.accounts(me().id);
+  return html`<section class="card"><h2>鏈上紀錄帳戶</h2>
+    <p class="note">選了「上鏈」的憑證，狀態由這個帳戶寫到 Sepolia。帳戶公布在本機構的 did.json（服務類型 DppLedgerAccount），驗證者只採信它寫的紀錄。綁定時帳戶要在 MetaMask 簽一份同意書，不花 gas。</p>
+    ${accts.length ? kv(accts.map((a, i) => [i === accts.length - 1 ? "目前" : "之前（紀錄仍有效）", mono(a.address)])) : empty("還沒有綁定。")}
+    <button type="button" class="btn" data-act="bindLedger">${accts.length ? "改用目前的 MetaMask 帳戶" : "用 MetaMask 綁定帳戶"}</button>
+  </section>`;
+}
+ACTIONS.bindLedger = async () => {
+  const wallet = (UI.wallet = await connectEthrWallet());
+  toast("請在 MetaMask 簽署同意書（不花 gas）…");
+  let sig;
+  try { sig = await wallet.signer.signMessage(ChainStatus.message(me().id, wallet.address)); } catch (e) { throw new Error(walletErrorMessage(e)); }
+  await ChainStatus.bind(me().id, wallet.address, sig);
+  toast(`已綁定 ${shortAddr(wallet.address)}，並公布在 did.json`);
+};
+ACTIONS.chainRecord = async (el) => {
+  const action = el.dataset.action, label = LEDGER.labels[action];
+  const wallet = (UI.wallet = await connectEthrWallet()); // reconnect: the user may have switched accounts in MetaMask
+  toast(`請在 MetaMask 確認「${label}」的交易，上鏈約需 10–30 秒…`);
+  try {
+    await ChainStatus.record(el.dataset.id, action, wallet, { onStep: (m) => toast(m) });
+  } catch (e) {
+    throw new Error(`${label}失敗：` + walletErrorMessage(e));
+  }
+  toast(`已在鏈上${label}`);
+};
+// Right after issuing with the chain option: register the issuance (the credential stays valid-but-unregistered if this fails)
+async function recordIssued(vc) {
+  try {
+    const wallet = (UI.wallet = await connectEthrWallet());
+    toast("請在 MetaMask 確認「登記簽發」的交易…");
+    await ChainStatus.record(vc.id, "issued", wallet, { onStep: (m) => toast(m) });
+    toast("已簽發並登記上鏈");
+  } catch (e) {
+    toast(`憑證已簽發，但還沒登記上鏈（${walletErrorMessage(e)}）。可以在憑證上按「登記簽發」重試。`, "bad");
+  }
+}
 ACTIONS.certStatus = async (el) => {
   await Issuance.setStatus(el.dataset.id, el.dataset.purpose, el.dataset.on === "1");
   toast("狀態清單已更新並重新發布");
@@ -317,7 +407,7 @@ async function pageCbHome() {
   const chain = await Trust.chain(org.did, "IsoCertificationCredential");
   return html`
     ${pageHead(org.name, "驗證機構入口：簽發、暫停與撤銷 ISO 證書。", html`<a class="btn primary" href="#/issue">簽發證書</a>`)}
-    <div class="stats">${stat("已簽發", certs.length)}${stat("有效", count("active"))}${stat("暫停中", count("suspended"))}${stat("已撤銷", count("revoked"))}</div>
+    <div class="stats">${stat("已簽發", certs.length)}${stat("有效", count("active"))}${stat("暫停中", count("suspended"))}${stat("已撤銷", count("revoked"))}${count("chain") ? stat("狀態在鏈上", count("chain")) : ""}</div>
     <section class="card"><h2>本機構的信任鏈</h2>
       ${chain.ok ? html`<ol class="chain">${chain.steps.slice().reverse().map((s) => html`<li><b>${orgName(s.did)}</b><span>${ROLE_NAMES[s.role]}</span>${mono(s.did)}</li>`)}</ol>`
         : html`<div class="alert bad">${chain.reason}</div>`}
@@ -328,7 +418,7 @@ async function pageCbHome() {
 async function pageIssued() {
   const certs = Issuance.issuedBy(me().id, "iso");
   return html`
-    ${pageHead("證書管理", "暫停可以恢復；撤銷無法恢復。兩者都只是翻轉狀態清單裡的一個位元，證書本身不用重簽。", html`<a class="btn primary" href="#/issue">簽發證書</a>`)}
+    ${pageHead("證書管理", "暫停可以恢復；撤銷無法恢復。用狀態清單的證書只是翻轉清單裡的一個位元；選了上鏈的證書，每個動作是一筆鏈上交易。證書本身都不用重簽。", html`<a class="btn primary" href="#/issue">簽發證書</a>`)}
     ${certs.length ? html`<div class="grid2">${certs.map((c) => certCard(c, { issuer: true }))}</div>` : empty("還沒有簽發任何證書。")}`;
 }
 
@@ -336,18 +426,27 @@ async function pageIssue() {
   const holders = Object.values(Store.state.orgs).filter((o) => o.kind === "brand");
   const next = new Date(Date.now() + 3 * 365 * 864e5).toISOString().slice(0, 10);
   return html`
-    ${pageHead("簽發證書", "稽核通過後簽發 ISO 證書憑證，交付到持有者的企業錢包。")}
-    <form class="card form narrow-form" data-form="issueIso">
+    ${pageHead("簽發證書", "稽核通過後簽發 ISO 證書憑證，交付到持有者的企業錢包（W3C VC，加上可選擇性揭露的 SD-JWT 版本）。")}
+    <div class="cols wide-left">
+    <form class="card form" data-form="issueIso">
       <label for="iso-holder">持有者</label><select id="iso-holder" name="holder">${holders.map((o) => html`<option value="${o.id}">${o.name}</option>`)}</select>
       <label for="iso-std">標準</label><select id="iso-std" name="standard">${["ISO 9001:2015", "ISO 14001:2015", "ISO 45001:2018", "ISO/IEC 27001:2022", "ISO 50001:2018"].map((s) => html`<option>${s}</option>`)}</select>
       <label for="iso-no">證書編號</label><input id="iso-no" name="number" required placeholder="例：TW-OHS-2026-0201">
       <label for="iso-scope">驗證範圍</label><input id="iso-scope" name="scope" required placeholder="例：電源產品之製造">
       <label for="iso-site">場址</label><input id="iso-site" name="site" placeholder="選填">
       <label for="iso-until">到期日</label><input id="iso-until" name="validUntil" type="date" value="${next}" required>
+      ${ledgerField("iso-ledger")}
       <button class="btn primary">簽章並交付</button>
-    </form>`;
+    </form>
+    ${ledgerAccountCard()}
+    </div>`;
 }
-FORMS.issueIso = async (f, d) => { await Issuance.issueIso(me().id, d.holder, d); toast("已簽發並交付證書"); go("#/issued"); };
+FORMS.issueIso = async (f, d) => {
+  const vc = await Issuance.issueIso(me().id, d.holder, d);
+  toast("已簽發並交付證書");
+  if (d.ledger && d.ledger !== "list") await recordIssued(vc);
+  go("#/issued");
+};
 
 async function pageStatus() {
   const lists = Object.values(Store.state.statusLists).filter((l) => l.orgId === me().id);
@@ -363,11 +462,24 @@ async function pageStatus() {
 /* ---------- Repairer: authorised access with a wallet ---------- */
 async function pageAccess() {
   const items = Object.values(Store.state.items).filter((i) => Passports.ofItem(i.upi)?.state === "published");
-  const A = (UI.access ??= { upi: items[0]?.upi, request: null, vp: null, result: null });
+  const A = (UI.access ??= { upi: items[0]?.upi, request: null, vp: null, result: null, format: "vp" });
   const held = Issuance.heldBy(me().id);
   const item = Store.state.items[A.upi], model = item && Store.state.models[item.gtin];
+  const sdHeld = [];
+  for (const c of held) if (c.sdJwt) sdHeld.push({ c, fields: (await VcEngine.sdJwt.claims(c.sdJwt)).disclosable });
+  const sd = A.format === "dc+sd-jwt";
+  const formatPick = html`<div class="checks-list">
+    <label class="check"><input type="radio" name="accFormat" value="vp" data-act-change="accFormat" ${sd ? "" : "checked"}><span>完整憑證（W3C VP）：驗證者看到憑證的全部欄位</span></label>
+    <label class="check"><input type="radio" name="accFormat" value="dc+sd-jwt" data-act-change="accFormat" ${sd ? "checked" : ""}><span>選擇性揭露（SD-JWT）：一張憑證，只給勾選的欄位</span></label></div>`;
+  const vpPick = held.length ? html`<div class="checks-list">${held.map((c) => html`<label class="check"><input type="checkbox" name="accVc" value="${c.vc.id}" checked>
+    <span>${credType(c.vc)} · 由 ${orgName(c.vc.issuer)} 簽發</span>${chip(Issuance.statusOf(c.vc))}</label>`)}</div>` : empty("錢包裡沒有憑證。");
+  const sdPick = sdHeld.length ? sdHeld.map(({ c, fields }, i) => html`<div class="section-block">
+    <label class="check"><input type="radio" name="accSd" value="${c.vc.id}" ${i === 0 ? "checked" : ""}><span>${credType(c.vc)} · 由 ${orgName(c.vc.issuer)} 簽發</span>${chip(Issuance.statusOf(c.vc))}</label>
+    <div class="checks-list sub">${fields.map((f) => html`<label class="check"><input type="checkbox" name="accDisc" data-cred="${c.vc.id}" value="${f.path}" ${f.path === "scope" ? "checked" : ""}>
+      <span>${CLAIM_LABELS[f.path] ?? f.path}：${typeof f.value === "object" ? JSON.stringify(f.value) : f.value}</span></label>`)}</div></div>`)
+    : empty("錢包裡沒有 SD-JWT 版本的憑證（重設示範資料，或請發證者重新簽發）。");
   return html`
-    ${pageHead("查詢維修資訊", "受限欄位要先證明身分：平台發出一次性請求，錢包用持有的資格憑證簽一份 VP 回應。")}
+    ${pageHead("查詢維修資訊", "受限欄位要先證明身分：平台發出一次性請求，錢包用持有的資格憑證回應，可以出示整張（VP）或只揭露部分欄位（SD-JWT）。")}
     <ol class="steps">
       <li class="step done"><div class="step-n">1</div><div class="step-b"><h3>選擇產品</h3>
         <select id="acc-item" data-act-change="accItem" aria-label="選擇產品">${items.map((i) => html`<option value="${i.upi}" ${i.upi === A.upi ? "selected" : ""}>${Store.state.models[i.gtin].name} · ${i.serial}</option>`)}</select>
@@ -376,40 +488,52 @@ async function pageAccess() {
         ${A.request ? kv([["challenge（nonce）", mono(A.request.challenge)], ["domain（受眾）", mono(A.request.domain)], ["有效到", dateFmt(A.request.expiresAt)]])
           : html`<button class="btn primary" data-act="accRequest">請求受限資訊</button>`}</div></li>
       <li class="step ${A.vp ? "done" : A.request ? "now" : ""}"><div class="step-n">3</div><div class="step-b"><h3>錢包出示資格憑證</h3>
-        ${held.length ? html`<div class="checks-list">${held.map((c) => html`<label class="check"><input type="checkbox" name="accVc" value="${c.vc.id}" checked>
-          <span>${credType(c.vc)} · 由 ${orgName(c.vc.issuer)} 簽發</span>${chip(Issuance.statusOf(c.vc))}</label>`)}</div>` : empty("錢包裡沒有憑證。")}
+        ${formatPick}${sd ? sdPick : vpPick}
+        ${sd ? html`<p class="note">沒勾的欄位只剩雜湊摘要送出去；錢包再用綁定的金鑰簽 KB-JWT，把這次的 challenge、受眾和實際送出的內容一起簽進去。</p>` : ""}
         <button class="btn primary" data-act="accPresent" ${A.request && !A.vp ? "" : "disabled"}>用錢包簽署並出示</button>
-        ${A.vp ? jsonBlock(A.vp, "出示的 VP") : ""}</div></li>
+        ${A.vp ? (typeof A.vp === "string" ? sdBlock(A.vp, "出示的 SD-JWT（JWT～揭露～KB-JWT）") : jsonBlock(A.vp, "出示的 VP")) : ""}</div></li>
       <li class="step ${A.result ? (A.result.ok ? "done" : "failed") : ""}"><div class="step-n">4</div><div class="step-b"><h3>平台驗證並做授權決策</h3>
         ${A.result ? html`<ul class="decision">${A.result.steps.map((s) => html`<li class="${s.ok ? "ok" : "bad"}"><b>${s.ok ? "✓" : "✗"} ${s.label}</b><span>${s.detail}</span></li>`)}</ul>
           ${A.result.errors?.length ? html`<p class="err">錯誤類型：${A.result.errors.join("、")}</p>` : ""}
-          <div class="row-actions"><button class="btn sm" data-act="accReplay">重送同一份 VP（示範重放攻擊）</button><button class="btn sm" data-act="accReset">重新開始</button></div>`
+          <div class="row-actions"><button class="btn sm" data-act="accReplay">重送同一份出示（示範重放攻擊）</button><button class="btn sm" data-act="accReset">重新開始</button></div>`
           : html`<p class="muted">出示後在這裡看到結果。</p>`}</div></li>
     </ol>
     ${A.result?.ok ? html`<section class="card"><h2>${model.name} · ${item.serial} 的受限資訊</h2>
-      ${A.result.sections.length ? A.result.sections.map((s) => html`<div class="section-block"><div class="card-head"><h3>${TIERS[s.credentialSubject.tier]}欄位</h3>${tierChip(s.credentialSubject.tier)}</div>
-        ${attrList(s.credentialSubject.attributes)}${verifySlot(s.id, true)}</div>`) : empty("這本護照沒有受限欄位。")}
+      ${Object.keys(A.result.disclosed ?? {}).length ? Object.entries(A.result.disclosed).map(([t, rows]) => html`<div class="section-block">
+        <div class="card-head"><h3>${TIERS[t]}欄位</h3>${tierChip(t)}</div>${attrList(rows)}</div>`) : empty("這本護照沒有受限欄位。")}
+      ${A.result.restricted ? html`<p class="note">平台交回的是品牌商簽的 SD-JWT，只揭露你的角色可讀的層級；其他層級的欄位只剩摘要，平台給不出內容，也改不了。</p>
+        ${sdSlot("access", A.result.restricted)}${sdBlock(A.result.restricted, "收到的受限欄位 SD-JWT")}` : ""}
     </section>` : ""}`;
 }
 const attrList = (attrs) => html`<dl class="attrs">${attrs.map((a) => html`<dt>${a.label}</dt><dd>${a.value}${a.unit ? html` <span class="unit">${a.unit}</span>` : ""}</dd>`)}</dl>`;
-ACTIONS.accItem = (el) => { UI.access = { upi: el.value, request: null, vp: null, result: null }; render(); };
+ACTIONS.accItem = (el) => { UI.access = { upi: el.value, request: null, vp: null, result: null, format: UI.access?.format ?? "vp" }; render(); };
+ACTIONS.accFormat = (el) => { UI.access = { ...UI.access, format: el.value, vp: null, result: null }; };
 ACTIONS.accRequest = async () => { UI.access.request = await Access.request(); };
 ACTIONS.accPresent = async () => {
+  if (UI.access.format === "dc+sd-jwt") {
+    const id = document.querySelector('input[name="accSd"]:checked')?.value;
+    if (!id) throw new Error("請選一張憑證");
+    const disclose = [...document.querySelectorAll('input[name="accDisc"]:checked')].filter((c) => c.dataset.cred === id).map((c) => c.value);
+    UI.access.vp = await Access.present(me().id, UI.access.request, [id], { format: "dc+sd-jwt", disclose });
+    UI.access.result = await Access.exchange(UI.access.vp, UI.access.upi);
+    return;
+  }
   const ids = [...document.querySelectorAll('input[name="accVc"]:checked')].map((c) => c.value);
   if (!ids.length) throw new Error("請至少選一張憑證");
   UI.access.vp = await Access.present(me().id, UI.access.request, ids);
   UI.access.result = await Access.exchange(UI.access.vp, UI.access.upi);
 };
 ACTIONS.accReplay = async () => { UI.access.result = await Access.exchange(UI.access.vp, UI.access.upi); };
-ACTIONS.accReset = () => { UI.access = { upi: UI.access.upi, request: null, vp: null, result: null }; };
+ACTIONS.accReset = () => { UI.access = { upi: UI.access.upi, request: null, vp: null, result: null, format: UI.access.format }; };
 
 async function pageWallet() {
   const held = Issuance.heldBy(me().id);
   return html`
-    ${pageHead("錢包", "本組織持有的憑證。憑證的主體是本組織的 DID，出示時用本組織的金鑰簽 VP。")}
+    ${pageHead("錢包", "本組織持有的憑證。每張都有 W3C VC 和 SD-JWT 兩種版本；主體是本組織的 DID，出示時用本組織的金鑰簽名。")}
     ${held.length ? html`<div class="grid2">${held.map((c) => html`<section class="card"><div class="card-head"><div><span class="eyebrow">${credType(c.vc)}</span><h2>${orgName(c.vc.issuer)}</h2></div>${chip(Issuance.statusOf(c.vc))}</div>
       ${kv([["主體", mono(c.vc.credentialSubject.id)], ["範圍", c.vc.credentialSubject.scope ?? "—"], ["到期", dayFmt(c.vc.validUntil)]])}
-      ${verifySlot(c.vc.id, true)}${jsonBlock(c.vc)}</section>`)}</div>` : empty("錢包是空的。")}`;
+      ${ChainStatus.kind(c.vc) ? html`<div class="row-actions" data-chain="${c.vc.id}" data-issuer="0">讀取鏈上狀態…</div>` : ""}
+      ${verifySlot(c.vc.id, true)}${jsonBlock(c.vc, "W3C VC")}${c.sdJwt ? sdBlock(c.sdJwt, "SD-JWT 版本（出示時可以只揭露部分欄位）") : ""}</section>`)}</div>` : empty("錢包是空的。")}`;
 }
 
 /* ---------- Platform operator ---------- */

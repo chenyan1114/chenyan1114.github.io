@@ -85,22 +85,26 @@ on("btnDppIssue", async () => {
       resolverHost: "id.example.com",
       status: () => VcEngine.statusFor(issuerKeys, { ledger: $("ledgerMode").value, blockNumber: currentBlock }),
     });
-    dpp.bundle = await DppEngine.signPassport(bundle, (doc) => VcEngine.sign(doc, issuerKeys));
-    $("dppVc").textContent = JSON.stringify({ passport: dpp.bundle.passport, sections: dpp.bundle.sections }, null, 2);
+    // Restricted fields become an SD-JWT VC, which this demo signs with Ed25519 only (did:key / did:web)
+    const sdOk = issuerKeys.cryptosuite === "eddsa-jcs-2022";
+    if (!sdOk) bundle.restricted = null;
+    dpp.bundle = await DppEngine.signPassport(bundle, (doc) => VcEngine.sign(doc, issuerKeys), (opts) => VcEngine.sdJwt.issue(opts, issuerKeys));
+    $("dppVc").textContent = JSON.stringify({ passport: dpp.bundle.passport, restricted: dpp.bundle.restricted }, null, 2);
     $("dppOut").hidden = false;
     $("dppResolver").hidden = false;
     $("dppPath").textContent = `GS1 路徑（資料庫的 key）：${dpp.bundle.upi}`;
-    const n = Object.keys(dpp.bundle.sections).length;
-    showStatus("dppMsg", "ok", `✓ 已簽發：公開護照 1 張＋分級欄位 ${n} 張（${dpp.bundle.passport.proof.cryptosuite}）` +
+    const n = dpp.bundle.restricted ? (await VcEngine.sdJwt.claims(dpp.bundle.restricted)).disclosable.length : 0;
+    showStatus("dppMsg", sdOk ? "ok" : "warn", `✓ 已簽發：公開護照 VC（${dpp.bundle.passport.proof.cryptosuite}）` +
+      (dpp.bundle.restricted ? `＋受限欄位 SD-JWT（${n} 個可選擇性揭露的欄位）` : sdOk ? "（沒有受限欄位）" : "；受限欄位要用 SD-JWT 簽，只支援 did:key／did:web 發證者，這次省略") +
       (dpp.cert ? "，並引用第 3 卡的證書。" : "。"));
   } catch (e) {
     showStatus("dppMsg", "err", "簽發失敗：" + e.message);
   }
 });
 
-on("btnDppResolve", () => {
+on("btnDppResolve", async () => {
   if (!dpp.bundle) return;
-  const res = DppEngine.resolve(dpp.bundle, { role: $("dppRole").value, accept: $("dppAccept").value });
+  const res = await DppEngine.resolve(dpp.bundle, { role: $("dppRole").value, accept: $("dppAccept").value });
   $("dppResolveMeta").textContent = `HTTP ${res.status}　Content-Type: ${res.contentType}　可讀分級：${res.tiers.map((t) => DppEngine.tiers[t]).join("、")}`;
   const html = res.contentType === "text/html";
   $("dppHtml").hidden = !html;
@@ -117,5 +121,9 @@ on("btnDppVerify", async () => {
     certificates, verify: (vc) => VcEngine.verify(vc, { rpcUrl: $("inRpc").value.trim() || undefined }),
   });
   for (const l of r.linked) (l.ok ? r.passes : r.warns).push(`[引用證書] ${l.reason}（${l.id}）`);
+  if (dpp.bundle.restricted) {
+    const sd = await VcEngine.sdJwt.verify(dpp.bundle.restricted, { rpcUrl: $("inRpc").value.trim() || undefined });
+    for (const k of ["passes", "warns", "fails"]) r[k].push(...sd[k].map((t) => `[受限欄位] ${t}`));
+  }
   renderReport(r, $("dppVerify"));
 });

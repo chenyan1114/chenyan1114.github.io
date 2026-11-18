@@ -72,12 +72,31 @@ const Remote = {
     Passports.saveDraft = (id, d) => after(this.api("PUT", `/api/v1/passports/${id}/draft`, d));
     Passports.publish = async (id) => (await after(this.api("POST", `/api/v1/passports/${id}/publish`))).passport;
     Issuance.issueIso = (cbId, holder, d) => after(this.api("POST", "/api/v1/credentials/iso", { ...d, holder }));
-    Issuance.issueRepairer = (brandId, holder, { scope }) => after(this.api("POST", "/api/v1/credentials/repairer", { holder, scope }));
+    Issuance.issueRepairer = (brandId, holder, { scope, ledger }) => after(this.api("POST", "/api/v1/credentials/repairer", { holder, scope, ledger }));
     Issuance.setStatus = (id, purpose, on) => after(this.api("POST", `/api/v1/credentials/${enc(id)}/status`, { purpose, on }));
     DidService.rotate = () => after(this.api("POST", "/api/v1/keys/rotate", {}));
     DidService.revoke = (keyId) => after(this.api("POST", `/api/v1/keys/${enc(keyId)}/revoke`, {}));
     Access.request = () => this.api("POST", "/api/v1/access-requests", {});
-    Access.present = (orgId, request, ids) => this.api("POST", "/api/v1/wallet/presentations", { challenge: request.challenge, domain: request.domain, credentials: ids });
+    Access.present = (orgId, request, ids, { format, disclose } = {}) => this.api("POST", "/api/v1/wallet/presentations", format === "dc+sd-jwt"
+      ? { challenge: request.challenge, domain: request.domain, format, credential: ids[0], disclose }
+      : { challenge: request.challenge, domain: request.domain, credentials: ids });
+    // On-chain status: the account signs its consent here, the server publishes it in the org's did.json
+    ChainStatus.bind = (orgId, address, signature) => after(this.api("POST", "/api/v1/ledger-accounts", { address, signature }));
+    // The issuer's MetaMask sends the transaction from this browser; the server reads it back from the chain and logs it
+    ChainStatus.record = async (vcId, action, wallet, { onStep } = {}) => {
+      const res = await VcEngine.status.record(Store.state.credentials[vcId].vc, wallet, action, { onStep });
+      for (let i = 0; ; i++) {
+        try {
+          await this.api("POST", `/api/v1/credentials/${enc(vcId)}/chain`, { action, tx: res.hash });
+          break;
+        } catch (e) {
+          if (e.status !== 409 || i >= 4) throw new Error(`交易已上鏈（${res.hash}），但伺服器登記失敗：${e.message}`);
+          await new Promise((ok) => setTimeout(ok, 3000)); // the server's RPC may lag a few blocks behind
+        }
+      }
+      await this.refresh();
+      return res;
+    };
     Access.exchange = async (vp, upi) => {
       const { gtin, serial } = DppEngine.gs1.parse(upi);
       try {

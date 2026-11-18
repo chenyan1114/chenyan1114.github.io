@@ -4,8 +4,9 @@
      verification  憑證驗證引擎      structure + signature + status in one report with a verdict; VPs; challenges
      status        吊銷與狀態管理    W3C Bitstring Status List (successor of Status List 2021), or history on chain
      keys          代管金鑰與身分    DIDs, and a custodial key lifecycle (create, rotate, revoke, did.json)
+   plus sdJwt (選擇性揭露): the same credentials as SD-JWT VCs, so a holder reveals only the claims it picks.
    plus events (the diagram's Webhook 事件通知): every engine emits what happened, subscribers get it.
-   Building blocks: vc.js · did-key.js / did-web.js / did-ethr.js · status.js · vc-ledger.js / eas.js · vp.js.
+   Building blocks: vc.js · did-key.js / did-web.js / did-ethr.js · status.js · vc-ledger.js / eas.js · vp.js · sd-jwt.js.
    Used by ui.js (cards 2–4), dpp-engine.js (card 6) and platform/. Load it after all of those files.
    The flat names (VcEngine.sign, VcEngine.verify, …) are kept as shortcuts to the engines below. */
 "use strict";
@@ -88,9 +89,12 @@ const VcEngine = {
 
   /* ---------- 憑證發行引擎 (issuance) ---------- */
   issuance: {
-    /* Formats this engine issues in the browser. SD-JWT VC (dc+sd-jwt) is issued by the EUDI backend
-       (server/issuer.mjs, @sd-jwt/sd-jwt-vc) through OpenID4VCI, not here. */
-    formats: { "vc+di": "W3C VC 2.0 + Data Integrity（eddsa-jcs-2022、ecdsa-secp256k1-recovery-jcs-demo）" },
+    /* Formats this engine issues in the browser. The EUDI backend (server/issuer.mjs) also issues SD-JWT VCs, with
+       ES256 and the Token Status List, through OpenID4VCI. */
+    formats: {
+      "vc+di": "W3C VC 2.0 + Data Integrity（eddsa-jcs-2022、ecdsa-secp256k1-recovery-jcs-demo）",
+      "dc+sd-jwt": "SD-JWT VC（EdDSA，選擇性揭露；VcEngine.sdJwt）",
+    },
     /* A generic unsigned VC 2.0. type: the credential's own type(s); subject: credentialSubject (object or array) */
     credential({ type, issuer, subject, id = "urn:uuid:" + crypto.randomUUID(), validFrom = new Date().toISOString(),
       validUntil, status, related, context = [] } = {}) {
@@ -111,9 +115,13 @@ const VcEngine = {
     },
     isoCertificate: (form, issuerDid, holderDid) => buildVc(form, issuerDid, holderDid),
     /* The credentialStatus a new VC from this issuer should carry, or undefined. A MetaMask did:ethr issuer
-       records history on chain (ERC-1056 events or EAS); a did:web issuer uses status lists on its domain. */
-    async statusFor(keys, { ledger = "erc1056", blockNumber } = {}) {
+       records history on chain (ERC-1056 events or EAS); a did:web issuer uses status lists on its domain, or the
+       chain when `account` names an Ethereum account its did.json publishes (ledger "eas" | "erc1056"). */
+    async statusFor(keys, { ledger = "erc1056", blockNumber, account } = {}) {
       if (keys?.viaWallet) return ledger === "eas" ? easStatusEntry(keys.did, await blockNumber?.()) : ledgerStatusEntry(keys.did);
+      if (account && (ledger === "eas" || ledger === "erc1056")) {
+        return ledger === "eas" ? easStatusEntry(keys.did, await blockNumber?.(), account) : ledgerStatusEntry(keys.did, account);
+      }
       if (String(keys?.did).startsWith("did:web:")) return statusEntries(keys.did);
       return undefined;
     },
@@ -174,6 +182,52 @@ const VcEngine = {
     unpack: (packed) => unpackVc(packed),
   },
 
+  /* ---------- 選擇性揭露 (selective disclosure): SD-JWT VC, sd-jwt.js ---------- */
+  sdJwt: {
+    /* { vct, claims, frame?, holder?, holderKid?, validFrom?, validUntil?, id?, status? } → compact SD-JWT with every disclosure */
+    async issue(opts, keys) {
+      const compact = await sdJwtIssue(opts, keys);
+      VcEngine.events.emit("credential.issued", { id: opts.id, credentialType: sdTypeOf(opts.vct), signer: keys.did, format: "dc+sd-jwt" });
+      return compact;
+    },
+    /* The same content as a signed W3C VC, as an SD-JWT VC (subject claims disclosable, same id and status entries) */
+    async fromVc(vc, keys, opts) {
+      const compact = await sdJwtFromVc(vc, keys, opts);
+      VcEngine.events.emit("credential.issued", { id: vc.id, credentialType: [].concat(vc.type).at(-1), signer: keys.did, format: "dc+sd-jwt" });
+      return compact;
+    },
+    claims: (compact) => sdJwtClaims(compact),
+    /* paths: the claims to reveal; holderKeys + request (challenge, domain) add the KB-JWT */
+    async present(compact, paths, { holderKeys, request } = {}) {
+      const out = await sdJwtPresent(compact, paths, { holderKeys, request });
+      if (holderKeys) VcEngine.events.emit("presentation.signed", { format: "dc+sd-jwt", signer: holderKeys.did, disclosed: paths.length });
+      return out;
+    },
+    /* Signature, disclosures, optional key binding, then the status entries it shares with the W3C version.
+       Returns report() fields tagged [SD-JWT] / [狀態], claims (what was disclosed), hidden, verdict */
+    async verify(compact, { kb = false, status = true, rpcUrl } = {}) {
+      const r = await sdJwtVerify(compact, { kb });
+      return VcEngine.sdJwt.finish(r, { status, rpcUrl });
+    },
+    /* Status + verdict on an sdJwtVerify / Verifier.verifySdJwt report */
+    async finish(r, { status = true, rpcUrl } = {}) {
+      for (const k of ["passes", "warns", "fails", "infos"]) r[k] = r[k].map((t) => `[SD-JWT] ${t}`);
+      if (status && r.payload) {
+        try {
+          const st = await verifyStatus(sdStatusView(r.payload), { rpcUrl, skipDigest: true });
+          for (const k of ["passes", "warns", "fails", "infos"]) r[k].push(...st[k].map((t) => `[狀態] ${t}`));
+        } catch (e) {
+          r.fails.push("[狀態] 驗證過程出錯：" + e.message);
+        }
+      }
+      r.verdict = r.fails.length ? "invalid" : r.warns.length ? "warning" : "valid";
+      VcEngine.events.emit("credential.verified", { id: r.payload?.jti, verdict: r.verdict, format: "dc+sd-jwt" });
+      return r;
+    },
+    vct: (type) => sdVct(type),
+    typeOf: (vct) => sdTypeOf(vct),
+  },
+
   /* ---------- 吊銷與狀態管理 (revocation and suspension) ---------- */
   status: {
     /* Which mechanism a VC uses: "bitstring" (W3C list on the issuer's site), "erc1056" / "eas" (on chain), or null */
@@ -195,10 +249,19 @@ const VcEngine = {
       VcEngine.events.emit("status.changed", { id: vc.id, action, list: list.id });
       return list;
     },
+    /* The account whose records count: the did:ethr issuer's address, or the account named in the status entry
+       (verification also requires the issuer's DID document to publish it, see ledgerAccount) */
+    account(vc) {
+      const entry = [].concat(vc?.credentialStatus ?? []).find((e) => e?.type === LEDGER.statusType || e?.type === EAS.statusType);
+      if (!entry) throw new Error("這張 VC 沒有鏈上狀態欄位");
+      if (String(vc.issuer).startsWith("did:ethr:")) return DID_METHODS["did:ethr:"].parse(vc.issuer).address;
+      if (!/^0x[0-9a-fA-F]{40}$/.test(entry.account ?? "")) throw new Error("credentialStatus 沒有寫明紀錄帳戶（account）");
+      return entry.account;
+    },
     /* On-chain history: the VC's current state, same shape for both backends ({ issued, suspended, revoked, history }) */
     async onChain(vc, { rpcUrl } = {}) {
       const kind = this.kind(vc);
-      const address = DID_METHODS["did:ethr:"].parse(vc.issuer).address;
+      const address = this.account(vc);
       if (kind === "erc1056") return vcLedgerState(await LEDGER.read(address, rpcUrl), vcStatusKey(vc));
       if (kind === "eas") {
         const reader = EAS.reader(rpcUrl);
@@ -214,7 +277,10 @@ const VcEngine = {
     /* Write one event with the issuer's wallet (issued | suspended | reinstated | revoked). Reads the state first and
        refuses pointless transactions; registers a missing EAS schema first (onStep tells the page what's happening) */
     async record(vc, wallet, action, { rpcUrl, onStep = () => {} } = {}) {
-      if (!wallet || wallet.did !== vc.issuer) throw new Error("只有發證帳戶本人能寫入：請用這張 VC 的 issuer 帳戶連接 MetaMask。");
+      const account = this.account(vc);
+      if (!wallet?.address || wallet.address.toLowerCase() !== account.toLowerCase()) {
+        throw new Error(`只有紀錄帳戶本人能寫入：請用 ${account} 連接 MetaMask${wallet?.address ? `（目前是 ${wallet.address}）` : ""}。`);
+      }
       const st = await this.onChain(vc, { rpcUrl });
       const refusal = ledgerRefusal(st, action);
       if (refusal) throw Object.assign(new Error(refusal), { refused: true });
