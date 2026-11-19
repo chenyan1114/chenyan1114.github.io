@@ -111,6 +111,13 @@ on("btnDppResolve", async () => {
   $("dppJson").hidden = html;
   if (html) $("dppHtml").srcdoc = res.body;
   else $("dppJson").textContent = JSON.stringify(res.body, null, 2);
+  // The restricted SD-JWT this role receives, drawn (js/sd-view.js); the public role gets none
+  const presented = dpp.bundle.restricted && (await DppEngine.disclose(dpp.bundle.restricted, $("dppRole").value));
+  if (presented) {
+    await sdViewRender($("dppSdViz"), presented, { title: `這個角色收到的受限欄位 SD-JWT`,
+      groups: { "tiers.restricted": DppEngine.tiers.restricted, "tiers.authority": DppEngine.tiers.authority },
+      noKb: "沒有 KB-JWT：resolver 依角色挑出揭露後直接交出，不綁定查詢者。查詢者的身分要在查詢前證明（平台用 VP 或 SD-JWT 出示）；內容是品牌商簽的，查詢者自己驗，平台改不了。" });
+  } else $("dppSdViz").replaceChildren();
 });
 
 on("btnDppVerify", async () => {

@@ -11,7 +11,7 @@ const html = (strings, ...vals) => raw(strings.reduce((out, s, i) => out + s + (
 
 const ACTIONS = {}; // data-act="name" → async (el, ev)
 const FORMS = {};   // data-form="name" → async (form, data)
-const UI = { access: null, tamper: null, rewrite: null, anchorCheck: null, rollback: null, wallet: null, verifyInput: "", secret: null, sd: {} }; // per-session page state
+const UI = { access: null, tamper: null, rewrite: null, anchorCheck: null, rollback: null, wallet: null, verifyInput: "", secret: null, sd: {}, sdv: {} }; // per-session page state
 
 const me = () => Store.org(Store.state.ui.org);
 const dateFmt = (iso) => (iso ? new Date(iso).toLocaleString("zh-TW", { hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—");
@@ -32,8 +32,25 @@ const CHIPS = {
 // Claim names of the qualification credentials, for the selective-disclosure checkboxes
 const CLAIM_LABELS = { name: "名稱", authorizedBy: "授權品牌", scope: "範圍", certificationStandard: "標準", certificateNumber: "證書編號", site: "場址" };
 const shortAddr = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-// An SD-JWT shown one part per line: <JWT>~ <disclosure>~ … ~<KB-JWT>
-const sdBlock = (compact, summary) => html`<details class="json"><summary>${summary}</summary><pre>${String(compact).split("~").join("~\n")}</pre></details>`;
+// An SD-JWT: opening it draws the structure diagram (js/sd-view.js, filled by hydrateSdViews); the raw string,
+// one part per line (<JWT>~ <disclosure>~ … ~<KB-JWT>), is one click further
+let sdvSeq = 0;
+const sdBlock = (compact, summary, noKb) => {
+  const key = "v" + ++sdvSeq;
+  UI.sdv[key] = { compact, noKb };
+  return html`<details class="json" data-sd-view="${key}"><summary>${summary}</summary><div class="sdv-host"><div class="loading">繪製中…</div></div>
+    <details class="json"><summary>原始字串</summary><pre>${String(compact).split("~").join("~\n")}</pre></details></details>`;
+};
+function hydrateSdViews(root) {
+  const draw = (el) => {
+    if (!el.open || el.dataset.drawn) return;
+    el.dataset.drawn = "1";
+    const { compact, noKb } = UI.sdv[el.dataset.sdView];
+    sdViewRender(el.querySelector(".sdv-host"), compact, { title: "結構圖", labels: CLAIM_LABELS, noKb,
+      groups: { "tiers.restricted": DppEngine.tiers.restricted, "tiers.authority": DppEngine.tiers.authority } });
+  };
+  for (const el of root.querySelectorAll("details[data-sd-view]")) { el.addEventListener("toggle", () => draw(el)); draw(el); }
+}
 // A verification slot for an SD-JWT that isn't in Store.state.credentials (kept in UI.sd under `key`)
 const sdSlot = (key, compact) => { UI.sd[key] = compact; return html`<div class="verify-slot" data-verify-sd="${key}" data-compact="1"><div class="loading">驗證中…</div></div>`; };
 const chip = (key, text) => html`<span class="chip ${CHIPS[key]?.[1] ?? "muted"}">${text ?? CHIPS[key]?.[0] ?? key}</span>`;
@@ -87,6 +104,7 @@ function verdictView(res, { compact = false } = {}) {
 const verifySlot = (vcId, compact) => html`<div class="verify-slot" data-verify="${vcId}"${compact ? raw(' data-compact="1"') : ""}><div class="loading">驗證中…</div></div>`;
 
 async function hydrateVerify(root) {
+  hydrateSdViews(root);
   for (const el of root.querySelectorAll("[data-verify], [data-verify-sd]")) {
     const vc = el.dataset.verifySd ? UI.sd[el.dataset.verifySd] : Store.state.credentials[el.dataset.verify]?.vc;
     try {
@@ -264,7 +282,8 @@ async function pagePassport({ id }) {
             : html`正式標籤印的是 ${mono(p.upi)}。這個示範 QR 指向本頁的公開頁；資料存在這台瀏覽器裡，換一支手機掃會找不到，用伺服器版（npm run platform-server）才行。`}</p></section>` : ""}
         <section class="card"><h2>版本</h2>
           ${p.versions.length ? html`<ol class="versions">${p.versions.slice().reverse().map((ver) => html`<li><b>v${ver.version}</b><span class="muted">${dateFmt(ver.signedAt)}</span>
-            ${jsonBlock(Store.state.credentials[ver.vcId].vc, "護照 VC")}${ver.restricted ? sdBlock(ver.restricted, "受限欄位 SD-JWT（每個欄位可單獨揭露）") : ""}</li>`)}</ol>` : empty("發布後，每個版本都會保留在這裡。")}
+            ${jsonBlock(Store.state.credentials[ver.vcId].vc, "護照 VC")}${ver.restricted ? sdBlock(ver.restricted, "受限欄位 SD-JWT（每個欄位可單獨揭露）",
+              "品牌商保管的完整版本，沒有 KB-JWT：查詢時平台依查詢者的角色只留下可讀層級的揭露再交出。") : ""}</li>`)}</ol>` : empty("發布後，每個版本都會保留在這裡。")}
         </section>
       </aside>
     </div>`;
@@ -502,7 +521,8 @@ async function pageAccess() {
       ${Object.keys(A.result.disclosed ?? {}).length ? Object.entries(A.result.disclosed).map(([t, rows]) => html`<div class="section-block">
         <div class="card-head"><h3>${TIERS[t]}欄位</h3>${tierChip(t)}</div>${attrList(rows)}</div>`) : empty("這本護照沒有受限欄位。")}
       ${A.result.restricted ? html`<p class="note">平台交回的是品牌商簽的 SD-JWT，只揭露你的角色可讀的層級；其他層級的欄位只剩摘要，平台給不出內容，也改不了。</p>
-        ${sdSlot("access", A.result.restricted)}${sdBlock(A.result.restricted, "收到的受限欄位 SD-JWT")}` : ""}
+        ${sdSlot("access", A.result.restricted)}${sdBlock(A.result.restricted, "收到的受限欄位 SD-JWT",
+          "沒有 KB-JWT：平台已經用你剛才的出示確認身分，這份只附上你可讀層級的揭露；內容是品牌商簽的，你自己驗得出來。")}` : ""}
     </section>` : ""}`;
 }
 const attrList = (attrs) => html`<dl class="attrs">${attrs.map((a) => html`<dt>${a.label}</dt><dd>${a.value}${a.unit ? html` <span class="unit">${a.unit}</span>` : ""}</dd>`)}</dl>`;

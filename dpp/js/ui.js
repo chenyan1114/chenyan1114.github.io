@@ -651,6 +651,16 @@ on("btnVpStatic", async () => {
 const SD_LABELS = { certificationStandard: "標準", certificateNumber: "證書編號", scope: "範圍", name: "持有人名稱" };
 let holderSd = null; // the holder's SD-JWT (every disclosure); one at a time
 
+/* The structure diagram under the buttons (js/sd-view.js): the holder's copy, a live preview of the ticked fields,
+   or the presentation that was actually sent */
+const sdShow = (compact, title, note) => sdViewRender($("sdViz"), compact, { title, note, labels: SD_LABELS });
+async function sdPreview() {
+  if (!holderSd) return;
+  const paths = [...document.querySelectorAll("#sdFields input:checked")].map((b) => b.value);
+  await sdShow(await VcEngine.sdJwt.present(holderSd, paths), "預覽：照目前勾選出示時，驗證者收到的內容",
+    "還沒加 KB-JWT：按「只出示勾選的欄位」時，持有人才回應驗證者的請求並簽上。");
+}
+
 async function renderSdFields() {
   const box = $("sdFields");
   box.replaceChildren();
@@ -669,6 +679,7 @@ async function renderSdFields() {
     li.append(box2, text);
     list.append(li);
   }
+  list.addEventListener("change", () => sdPreview().catch((e) => ($("sdStatus").textContent = "預覽失敗：" + e.message)));
   box.append(list);
 }
 
@@ -682,6 +693,7 @@ on("btnSdIssue", async () => {
     const holderKid = holderKeys.verificationMethod ?? holderKeys.did + "#" + SUITES[holderKeys.cryptosuite].fragment(holderKeys.did);
     holderSd = await VcEngine.sdJwt.fromVc(vc, issuerKeys, { holderKid });
     await renderSdFields();
+    await sdShow(holderSd, "持有人收到的 SD-JWT（完整版本）", "持有人手上有全部的揭露；勾選下方的欄位，可以預覽出示時只留下哪些。");
     $("sdStatus").textContent = `✓ 持有人收到 SD-JWT（${holderSd.length} 字元，${holderSd.split("~").length - 2} 個揭露）。勾選要給驗證者看的欄位。`;
   } catch (e) {
     $("sdStatus").textContent = "無法簽發：" + (e instanceof SyntaxError ? "第 3 卡還沒有 VC" : e.message);
@@ -698,6 +710,7 @@ on("btnSdPresent", async () => {
     const paths = [...document.querySelectorAll("#sdFields input:checked")].map((b) => b.value);
     const pres = await VcEngine.sdJwt.present(holderSd, paths, { holderKeys, request });
     $("vpOut").textContent = pres;
+    await sdShow(pres, `出示給${verifiers[mode].name}的 SD-JWT`);
     $("sdStatus").textContent = `✓ 已出示 ${paths.length} 個欄位（${paths.map((p) => SD_LABELS[p] ?? p).join("、") || "沒有"}），KB-JWT 綁定${verifiers[mode].name}的 challenge。按「提交」給${verifiers[mode].name}驗證。`;
   } catch (e) {
     $("sdStatus").textContent = "出示失敗：" + e.message;

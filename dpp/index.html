@@ -320,6 +320,7 @@
       </section>
     </div>
     <pre id="vpOut">把簽好的 VC 放進錢包，再按「產生並簽署 VP」。</pre>
+    <div id="sdViz"></div>
     <details class="hint">
       <summary>技術細節</summary>
       <ul>
@@ -439,6 +440,7 @@
       <p class="hint" id="dppResolveMeta"></p>
       <iframe id="dppHtml" title="resolver 回傳的 HTML" sandbox="" hidden></iframe>
       <pre id="dppJson" hidden></pre>
+      <div id="dppSdViz"></div>
       <div id="dppVerify"></div>
     </div>
     <details class="hint">
@@ -464,7 +466,7 @@
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <!-- GitHub Pages lets browsers cache files for 10 minutes; old JS mixed with new HTML after a deploy breaks the page, so always fetch fresh JS -->
 <script>
-  for (const f of ["vc.js", "did-key.js", "did-web.js", "status.js", "did-ethr.js", "vc-ledger.js", "eas.js", "vp.js", "sd-jwt.js", "vc-engine.js", "dpp-engine.js", "ui.js", "eudi.js", "dpp-ui.js"]) {
+  for (const f of ["vc.js", "did-key.js", "did-web.js", "status.js", "did-ethr.js", "vc-ledger.js", "eas.js", "vp.js", "sd-jwt.js", "sd-view.js", "vc-engine.js", "dpp-engine.js", "ui.js", "eudi.js", "dpp-ui.js"]) {
     const s = document.createElement("script");
     s.src = `./js/${f}?t=${Date.now()}`;
     s.async = false; // injected scripts are async by default; false keeps execution order

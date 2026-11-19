@@ -221,3 +221,59 @@ async function sdJwtVerify(compact, { kb = false } = {}) {
 function sdStatusView(payload) {
   return { id: payload.jti, issuer: payload.iss, credentialStatus: payload.credentialStatus };
 }
+
+/* Anatomy of an SD-JWT, for the visualisation (js/sd-view.js): decodes every part and links each disclosure to the
+   digest slot it fills in the signed JWT. Nothing here is a verification: sdJwtVerify does that. Returns
+   { header, payload, alg, slots: [{ path, digest, array, disclosure }], disclosures: [{ index, raw, salt, name,
+   value, digest, path, matched }], kb: { header, payload, sdHash, sdHashOk } | null, lengths }. */
+async function sdJwtAnatomy(compact) {
+  const parts = sdParts(compact);
+  const { header, payload } = sdDecodeJwt(parts.jwt);
+  const digestOf = async (raw) => base64urlEncode(await sha256(raw));
+  const disclosures = await Promise.all(parts.disclosures.map(async (raw, index) => {
+    let arr;
+    try { arr = sdJson(raw); } catch { arr = null; }
+    const ok = Array.isArray(arr) && (arr.length === 3 || arr.length === 2);
+    return { index, raw, salt: ok ? arr[0] : null, name: ok && arr.length === 3 ? arr[1] : null,
+      value: ok ? arr.at(-1) : null, digest: await digestOf(raw), path: null, matched: false, malformed: !ok };
+  }));
+  const byDigest = new Map(disclosures.map((d) => [d.digest, d]));
+  const slots = [];
+  // Walk the signed payload and every revealed value: each _sd entry (object claim) or {"...": digest} (array
+  // element) is a slot; a revealed disclosure fills it and may hold further slots of its own
+  const walk = (node, path) => {
+    if (Array.isArray(node)) {
+      node.forEach((x, i) => {
+        if (isPlainObject(x) && typeof x["..."] === "string" && Object.keys(x).length === 1) fill(x["..."], `${path}[${i}]`, true);
+        else walk(x, `${path}[${i}]`);
+      });
+    } else if (isPlainObject(node)) {
+      for (const dg of Array.isArray(node._sd) ? node._sd : []) fill(dg, path, false);
+      for (const [k, v] of Object.entries(node)) if (k !== "_sd") walk(v, path ? `${path}.${k}` : k);
+    }
+  };
+  const fill = (digest, parent, array) => {
+    const d = byDigest.get(digest);
+    const slot = { path: parent, digest, array, disclosure: d ?? null };
+    slots.push(slot);
+    if (!d || d.matched) return;
+    d.matched = true;
+    d.path = array ? parent : parent ? `${parent}.${d.name}` : d.name;
+    walk(d.value, d.path);
+  };
+  walk(payload, "");
+
+  let kb = null;
+  if (parts.kb) {
+    try {
+      const { header: h, payload: p } = sdDecodeJwt(parts.kb);
+      const presented = String(compact).trim().slice(0, -parts.kb.length);
+      const sdHash = await digestOf(presented);
+      kb = { header: h, payload: p, sdHash, sdHashOk: p.sd_hash === sdHash };
+    } catch {
+      kb = { header: null, payload: null, sdHash: null, sdHashOk: false };
+    }
+  }
+  return { header, payload, alg: payload._sd_alg ?? "sha-256", slots, disclosures, kb,
+    lengths: { jwt: parts.jwt.length, disclosures: parts.disclosures.map((d) => d.length), kb: parts.kb?.length ?? 0 } };
+}
