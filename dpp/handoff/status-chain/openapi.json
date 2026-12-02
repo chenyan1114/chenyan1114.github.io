@@ -1,0 +1,228 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "DPP Platform — Status Management and On-chain Anchoring API",
+    "version": "1.0.0-demo",
+    "description": "Contract for revoking, suspending and reinstating credentials (W3C Bitstring Status List) and for anchoring status list versions and the audit hash chain on Sepolia through EAS. Signing keys and the Ethereum account stay on the server: clients never sign or send transactions. Course demo, not a production service. User-facing error descriptions are in Traditional Chinese; the machine-readable `error` codes are stable."
+  },
+  "servers": [
+    { "url": "http://localhost:4000", "description": "Platform backend (npm run platform-server)" },
+    { "url": "http://127.0.0.1:8790", "description": "Offline mock (node handoff/status-chain/mock-server.mjs); no signing, no chain" }
+  ],
+  "security": [{ "bearer": [] }],
+  "paths": {
+    "/api/v1/credentials": {
+      "get": {
+        "operationId": "listCredentials",
+        "summary": "Credentials the tenant issued or holds",
+        "responses": {
+          "200": { "description": "List", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/CredentialSummary" } } } } },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/credentials/status": {
+      "get": {
+        "operationId": "getCredentialStatus",
+        "summary": "One credential's state, its status list entries and how far each list is anchored",
+        "description": "Allowed for the issuer and the holder. Any other tenant gets 404, so a credential's existence does not leak.",
+        "parameters": [{ "name": "credential_id", "in": "query", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CredentialStatus" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/credentials/transition": {
+      "post": {
+        "operationId": "transitionCredential",
+        "summary": "Suspend, reinstate or revoke (issuer only)",
+        "description": "Allowed transitions: suspend (active → suspended), reinstate (suspended → active), revoke (active or suspended → revoked). Revocation is final. The server sets the bit, re-signs the status list with the issuer's key and publishes the new version. With anchor: true it also queues a status-lists anchoring job; the change takes effect even if that request is refused (then `anchor` carries the error). Errors: 400 invalid_request / idempotency_key_required, 403 forbidden (holder), 404 not_found, 409 invalid_transition / already_revoked / chain_status / idempotency_conflict / idempotency_in_progress.",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TransitionRequest" } } } },
+        "responses": {
+          "200": { "description": "New state (or the stored response of an earlier identical request, with Idempotent-Replayed: true)",
+            "headers": { "Idempotent-Replayed": { "schema": { "type": "string", "enum": ["true"] } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TransitionResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/chain/account": {
+      "get": {
+        "operationId": "getChainAccount",
+        "summary": "The platform's anchoring account on Sepolia",
+        "responses": {
+          "200": { "description": "Account", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChainAccount" } } } },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/chain/anchors": {
+      "post": {
+        "operationId": "requestAnchor",
+        "summary": "Create an anchoring job (asynchronous)",
+        "description": "status-lists: every status list of the tenant (of all tenants for the platform operator) whose current version is not anchored yet, in one EAS multiAttest transaction. audit-head: the head of the audit hash chain (platform operator only). Returns 202 with the job; poll GET /api/v1/chain/anchors/{id}. While a job of the same kind is still queued, that job is returned instead of a new one. Errors: 400 invalid_request / idempotency_key_required, 403 forbidden, 409 nothing_to_anchor / anchor_account_mismatch / account_unfunded / audit_chain_broken / idempotency_conflict, 429 quota_exceeded (with Retry-After).",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AnchorRequest" } } } },
+        "responses": {
+          "202": { "description": "Job accepted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AnchorJob" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "get": {
+        "operationId": "listAnchors",
+        "summary": "The tenant's anchoring jobs, newest first",
+        "responses": {
+          "200": { "description": "Jobs", "content": { "application/json": { "schema": { "type": "object", "required": ["jobs"], "properties": { "jobs": { "type": "array", "items": { "$ref": "#/components/schemas/AnchorJob" } } } } } } },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/chain/anchors/{id}": {
+      "get": {
+        "operationId": "getAnchor",
+        "summary": "One anchoring job",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Job", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AnchorJob" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/hosted": {
+      "get": {
+        "operationId": "getHosted",
+        "summary": "Public: a hosted did.json or status list credential (the URL a credential's credentialStatus points at)",
+        "security": [],
+        "parameters": [{ "name": "url", "in": "query", "required": true, "schema": { "type": "string", "format": "uri" } }],
+        "responses": {
+          "200": { "description": "The document", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": { "type": "http", "scheme": "bearer", "description": "Tenant API key (dpp_<tenant>_…). API keys act with the editor role. The mock accepts only the literal tokens mock-tenant-a, mock-tenant-b and mock-operator." }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key", "in": "header", "required": true,
+        "description": "8–128 visible ASCII characters, one per intended operation (crypto.randomUUID()). After a timeout or network error, resend the exact same request with the same key. Same key + same request → the stored response; same key + different request → 409 idempotency_conflict. Only successful responses are stored, for 24 hours.",
+        "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{8,128}$" }
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "Error. 429 responses carry Retry-After (seconds). An error produced before the API (proxy, network) may not be JSON.",
+        "headers": { "Retry-After": { "schema": { "type": "integer" } } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object", "required": ["error", "error_description"],
+        "properties": {
+          "error": { "type": "string", "examples": ["invalid_transition", "already_revoked", "idempotency_conflict", "nothing_to_anchor", "account_unfunded", "quota_exceeded"] },
+          "error_description": { "type": "string" }
+        }
+      },
+      "State": { "type": "string", "enum": ["active", "suspended", "revoked"] },
+      "CredentialSummary": {
+        "type": "object", "required": ["id", "kind", "issued", "status", "type"],
+        "properties": {
+          "id": { "type": "string" }, "kind": { "type": "string" }, "issued": { "type": "boolean", "description": "true: this tenant issued it; false: it holds it" },
+          "status": { "type": "string", "enum": ["active", "suspended", "revoked", "chain"], "description": "chain: the status is recorded on chain by the issuer's own account, not in a status list" },
+          "type": { "type": "string" }
+        }
+      },
+      "AnchorRef": {
+        "type": "object", "required": ["state"],
+        "properties": {
+          "state": { "type": "string", "enum": ["never", "current", "behind"], "description": "current: the list's current version is anchored; behind: an older version is anchored" },
+          "uid": { "type": ["string", "null"] }, "tx_hash": { "type": ["string", "null"] }, "block": { "type": ["integer", "null"] }, "at": { "type": ["string", "null"] }
+        }
+      },
+      "StatusEntry": {
+        "type": "object", "required": ["purpose", "list_url", "index", "set", "list_digest", "anchor"],
+        "properties": {
+          "purpose": { "type": "string", "enum": ["revocation", "suspension"] },
+          "list_url": { "type": "string" }, "index": { "type": "integer" }, "set": { "type": "boolean" },
+          "list_digest": { "type": ["string", "null"], "description": "0x + SHA-256 of the JCS-canonicalised status list credential; what gets anchored" },
+          "anchor": { "$ref": "#/components/schemas/AnchorRef" }
+        }
+      },
+      "CredentialStatus": {
+        "type": "object", "required": ["credential_id", "type", "issuer", "method", "state", "entries"],
+        "properties": {
+          "credential_id": { "type": "string" }, "type": { "type": "string" }, "issuer": { "type": "string" },
+          "method": { "type": "string", "enum": ["status-list", "chain"] },
+          "state": { "oneOf": [{ "$ref": "#/components/schemas/State" }, { "type": "null" }], "description": "null when method is chain" },
+          "entries": { "type": "array", "items": { "$ref": "#/components/schemas/StatusEntry" } },
+          "note": { "type": "string" }
+        }
+      },
+      "TransitionRequest": {
+        "type": "object", "required": ["credential_id", "action"], "additionalProperties": false,
+        "properties": {
+          "credential_id": { "type": "string" },
+          "action": { "type": "string", "enum": ["suspend", "reinstate", "revoke"] },
+          "anchor": { "type": "boolean", "default": false, "description": "Also queue a status-lists anchoring job" }
+        }
+      },
+      "TransitionResponse": {
+        "allOf": [{ "$ref": "#/components/schemas/CredentialStatus" }, {
+          "type": "object", "required": ["previous_state", "anchor"],
+          "properties": {
+            "previous_state": { "$ref": "#/components/schemas/State" },
+            "anchor": { "oneOf": [{ "$ref": "#/components/schemas/AnchorJob" }, { "$ref": "#/components/schemas/Error" }, { "type": "null" }] }
+          }
+        }]
+      },
+      "ChainAccount": {
+        "type": "object", "required": ["address", "chain_id", "network", "usable"],
+        "properties": {
+          "address": { "type": "string", "pattern": "^0x[0-9a-fA-F]{40}$" }, "chain_id": { "const": 11155111 }, "network": { "const": "sepolia" },
+          "balance_wei": { "type": ["string", "null"] },
+          "anchoring_account": { "type": ["string", "null"], "description": "The account fixed by the first anchor; verifiers trust only its records" },
+          "published_account": { "type": ["string", "null"], "description": "The account the platform's did.json publishes (service DppAnchorAccount)" },
+          "usable": { "type": "boolean" }, "problem": { "type": ["string", "null"] }, "daily_limit": { "type": "integer" }
+        }
+      },
+      "AnchorRequest": {
+        "type": "object", "required": ["kind"], "additionalProperties": false,
+        "properties": { "kind": { "type": "string", "enum": ["status-lists", "audit-head"] } }
+      },
+      "AnchorJob": {
+        "type": "object", "required": ["id", "kind", "state", "created_at", "updated_at", "chain_id"],
+        "properties": {
+          "id": { "type": "string" }, "kind": { "type": "string", "enum": ["status-lists", "audit-head"] },
+          "state": { "type": "string", "enum": ["queued", "submitted", "confirmed", "failed"], "description": "queued → submitted (tx_hash known) → confirmed (receipt read, attestations checked and recorded) | failed" },
+          "tenant": { "type": "string" }, "created_at": { "type": "string" }, "updated_at": { "type": "string" },
+          "chain_id": { "const": 11155111 }, "account": { "type": "string" },
+          "lists": { "type": ["array", "null"], "items": { "type": "object", "properties": { "url": { "type": "string" }, "purpose": { "type": "string" }, "digest": { "type": "string" } } } },
+          "audit_seq": { "type": ["integer", "null"] },
+          "schema_tx": { "type": ["string", "null"], "description": "Set when this job had to register the EAS schema first" },
+          "tx_hash": { "type": ["string", "null"] }, "block": { "type": ["integer", "null"] },
+          "attestation_uids": { "type": "array", "items": { "type": "string" } },
+          "explorer": { "type": ["string", "null"] }, "attestations": { "type": "array", "items": { "type": "string" } },
+          "note": { "type": ["string", "null"] }, "error": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

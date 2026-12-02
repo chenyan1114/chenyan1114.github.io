@@ -855,7 +855,8 @@ const Verify = {
     const bits = await StatusService.decode(listVc.credentialSubject.encodedList);
     const i = Number(e.statusListIndex);
     const on = (bits[i >> 3] & (0x80 >> (i & 7))) !== 0;
-    if (on) return { status: "fail", detail: e.statusPurpose === "suspension" ? "已被發證者暫停" : "已被發證者撤銷" };
+    // The bit is trusted only after the anchoring check above; say so, so a verifier knows the list wasn't stale
+    if (on) return { status: "fail", detail: (e.statusPurpose === "suspension" ? "已被發證者暫停" : "已被發證者撤銷") + (ledger?.status === "pass" ? `（狀態清單${ledger.detail}）` : "") };
     if (ledger?.status === "warn") return { status: "warn", detail: "狀態清單查詢：有效，但" + ledger.detail };
     return { status: "pass", detail: "狀態清單查詢：有效" + (ledger ? `（${ledger.detail}）` : "") };
   },

@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>狀態管理與上鏈 API 示範</title>
+<link rel="icon" href="../../img/favicon.png">
+<style>
+:root {
+  --paper: #f3f5f1; --surface: #ffffff; --sunken: #e8ede8; --ink: #15212b; --ink-2: #4a5864; --rule: #d3dbd5;
+  --accent: #0b7a5c; --accent-ink: #ffffff; --ok: #0b7a5c; --warn: #9a5a00; --bad: #b3263e; --code: #13212b; --code-ink: #e6eeea; --code-2: #9fb5ad; --code-k: #6fd8b6;
+  --sans: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --paper: #0f1519; --surface: #162027; --sunken: #1c2830; --ink: #e5ece9; --ink-2: #a2b0ac; --rule: #2a3940;
+  --accent: #4fc7a0; --accent-ink: #0b1a14; --ok: #4fc7a0; --warn: #e0a650; --bad: #f07d90; --code: #0b1115; color-scheme: dark;
+} }
+:root[data-theme="dark"] {
+  --paper: #0f1519; --surface: #162027; --sunken: #1c2830; --ink: #e5ece9; --ink-2: #a2b0ac; --rule: #2a3940;
+  --accent: #4fc7a0; --accent-ink: #0b1a14; --ok: #4fc7a0; --warn: #e0a650; --bad: #f07d90; --code: #0b1115; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 400 15px/1.65 var(--sans); }
+a { color: var(--accent); }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 32px 16px 80px; }
+header h1 { font-size: 28px; margin: 0 0 6px; }
+header p { margin: 0; color: var(--ink-2); max-width: 760px; }
+.panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; padding: 16px 18px; margin: 20px 0; }
+.modes { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+.modes label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.backend { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+.backend label { display: grid; gap: 4px; font-size: 13px; color: var(--ink-2); }
+input[type=text], input[type=password] { font: 14px var(--mono); padding: 7px 9px; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); color: var(--ink); width: 100%; }
+.hint { font-size: 13px; color: var(--ink-2); margin: 8px 0 0; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; position: sticky; top: 0; z-index: 2; background: var(--paper); padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.bar .status { margin-left: auto; font-size: 13px; color: var(--ink-2); }
+button { font: 500 14px var(--sans); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--rule); background: var(--surface); color: var(--ink); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+ol.steps { list-style: none; padding: 0; margin: 16px 0 0; display: grid; gap: 14px; }
+.step { background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; padding: 14px 16px; }
+.step.next { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.step.done { opacity: 1; }
+.step.pending .io { display: none; }
+.step-head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.num { font: 600 13px var(--mono); color: var(--accent); min-width: 24px; }
+.step h2 { font-size: 17px; margin: 0; }
+.step .why { margin: 4px 0 0 36px; color: var(--ink-2); font-size: 14px; }
+.step .run { margin-left: auto; }
+.io { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-top: 12px; }
+@media (max-width: 760px) { .io { grid-template-columns: 1fr; } .step .why { margin-left: 0; } }
+.box { background: var(--code); color: var(--code-ink); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+.box .label { font: 600 11px var(--mono); letter-spacing: .08em; color: var(--code-2); margin-bottom: 6px; }
+.box pre { margin: 0; font: 12.5px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+.box .line { font: 600 13px var(--mono); margin-bottom: 6px; overflow-wrap: anywhere; }
+.box .hdr { font: 12.5px var(--mono); color: var(--code-k); overflow-wrap: anywhere; }
+.code-2 { color: var(--code-2); }
+.s2 { color: #6fd8b6; } .s4 { color: #f0b56b; } .s5 { color: #f07d90; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.chip { font: 600 12px var(--mono); padding: 2px 9px; border-radius: 99px; border: 1px solid currentColor; }
+.chip.on { background: var(--code-k); color: var(--code); border-color: var(--code-k); }
+.err { color: var(--bad); }
+footer { margin-top: 32px; font-size: 13px; color: var(--ink-2); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>狀態管理與上鏈 API 示範</h1>
+    <p>一步一步呼叫 API：撤銷、暫停、恢復憑證，再把狀態清單錨定到 Sepolia。每一步會並排顯示送出的 HTTP 請求和收到的回應。
+      合約見 <a href="openapi.json">openapi.json</a>，說明見 <a href="README.md">README</a>。</p>
+  </header>
+
+  <section class="panel" aria-label="連線方式">
+    <div class="modes" role="radiogroup" aria-label="要呼叫哪一個 API">
+      <strong>呼叫對象</strong>
+      <label><input type="radio" name="mode" value="mock" checked> 瀏覽器內模擬（不用後端）</label>
+      <label><input type="radio" name="mode" value="backend"> 本機的平台後端</label>
+    </div>
+    <p class="hint" id="modeHint"></p>
+    <div class="backend" id="backendFields" hidden>
+      <label>後端網址<input type="text" id="baseUrl" value="http://localhost:4000" spellcheck="false"></label>
+      <label>發證者 API 金鑰（tqv）<input type="password" id="keyIssuer" autocomplete="off" spellcheck="false" placeholder="dpp_tqv_…"></label>
+      <label>持有人 API 金鑰（fantech）<input type="password" id="keyHolder" autocomplete="off" spellcheck="false" placeholder="dpp_fantech_…"></label>
+    </div>
+  </section>
+
+  <div class="bar">
+    <button class="primary" id="btnNext">執行下一步</button>
+    <button id="btnAll">全部執行</button>
+    <button id="btnReset">重新開始</button>
+    <span class="status" id="barStatus" role="status" aria-live="polite"></span>
+  </div>
+
+  <ol class="steps" id="steps"></ol>
+
+  <footer>
+    瀏覽器內模擬用的是交接包的 <code>mock-api.mjs</code>：沒有簽章，也沒有鏈，交易雜湊是假的。真的流程請連本機後端（<code>npm run platform-server</code>），上鏈需要伺服器帳戶有 Sepolia 測試幣。
+    · <a href="../../platform/">DPP 信任平台</a> · <a href="../../">課堂 demo</a>
+  </footer>
+</div>
+
+<script type="module">
+/* The API demo as a page: the same steps as scripts/demo-status-chain.mjs. "Mock" answers from mock-api.mjs inside
+   this page (works on GitHub Pages); "backend" calls a running platform backend with two API keys typed here
+   (kept in memory only, never stored or shown). Everything shown is built with textContent. */
+import { createMockApi } from "./mock-api.mjs";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const newKey = () => crypto.randomUUID();
+const isBackend = () => document.querySelector("input[name=mode]:checked").value === "backend";
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+const short = (v) => JSON.stringify(v, (k, x) => (typeof x === "string" && x.length > 66 ? x.slice(0, 38) + "…" + x.slice(-12) : x), 2);
+const pick = (o, ...ks) => Object.fromEntries(ks.filter((k) => o && k in o).map((k) => [k, o[k]]));
+const statusShow = (b) => ({ ...pick(b, "credential_id", "previous_state", "state", "method"), entries: b.entries?.map((e) => ({ purpose: e.purpose, set: e.set, anchor: e.anchor.state })), ...(b.anchor !== undefined && { anchor: b.anchor && (b.anchor.id ? pick(b.anchor, "id", "state") : b.anchor) }) });
+
+/* ---------- where requests go ---------- */
+let env; // { mode, base, fetch, tokens: { issuer, holder }, shownToken(who) }
+function makeEnv() {
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  if (mode === "mock") {
+    const mock = createMockApi({ stepMs: { submitted: 1500, confirmed: 3500 } }); // slow enough to watch
+    return { mode, base: "http://127.0.0.1:8790", fetch: mock.fetch, tokens: { issuer: "mock-tenant-a", holder: "mock-tenant-b" }, shownToken: (t) => t };
+  }
+  const base = $("baseUrl").value.trim().replace(/\/+$/, "");
+  const issuer = $("keyIssuer").value.trim(), holder = $("keyHolder").value.trim();
+  if (!/^https?:\/\/[^/]+$/.test(base)) throw new Error("後端網址要像 http://localhost:4000（不含路徑）");
+  if (!issuer || !holder) throw new Error("請填發證者（tqv）與持有人（fantech）的 API 金鑰：在 data/platform/api-keys.local.json");
+  return { mode, base, fetch: (u, i) => fetch(u, i), tokens: { issuer, holder }, shownToken: (t) => t.slice(0, t.lastIndexOf("_") + 1) + "…（隱藏）" };
+}
+function showMode() {
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  $("backendFields").hidden = mode !== "backend";
+  $("modeHint").textContent = mode === "mock"
+    ? "用交接包的模擬 API，在這個分頁裡回應。不用任何後端，換頁或重新開始就會重設。"
+    : "連到你電腦上的平台後端（npm run platform-server）。金鑰只放在這個分頁的記憶體裡，不會儲存，也不會顯示。這個模式每次會先簽一張新的 ISO 證書。";
+}
+
+/* ---------- one request, drawn into a step ---------- */
+async function call(card, method, path, { who = "issuer", body, key, show = (b) => b, showBody = (b) => b } = {}) {
+  const io = card.querySelector(".io");
+  const req = el("div", "box"), res = el("div", "box");
+  req.append(el("div", "label", "請求"), el("div", "line", `${method} ${path}`));
+  req.append(el("div", "hdr", `Authorization: Bearer ${env.shownToken(env.tokens[who])}　（${who === "issuer" ? "發證者" : "持有人"}）`));
+  if (key) req.append(el("div", "hdr", `Idempotency-Key: ${key}`));
+  if (body) req.append(el("pre", null, short(showBody(body))));
+  res.append(el("div", "label", "回應"), el("div", "line code-2", "等待回應…"));
+  io.replaceChildren(req, res);
+  const headers = { Authorization: "Bearer " + env.tokens[who], Accept: "application/json", ...(body && { "Content-Type": "application/json" }), ...(key && { "Idempotency-Key": key }) };
+  let r, data = null;
+  try {
+    r = await env.fetch(env.base + path, { method, headers, body: body && JSON.stringify(body) });
+    data = await r.json().catch(() => null);
+  } catch (e) {
+    res.replaceChildren(el("div", "label", "回應"), el("div", "line s5", "連不上：" + e.message), el("div", "hdr", "後端有開嗎？從 https 網頁連 http://localhost 時，瀏覽器可能會擋；可以改用 http://localhost:8765 開這一頁。"));
+    throw e;
+  }
+  const line = el("div", `line s${String(r.status)[0]}`, `${r.status} ${r.ok ? "OK" : data?.error ?? ""}`);
+  res.replaceChildren(el("div", "label", "回應"), line);
+  if (r.headers.get("idempotent-replayed")) res.append(el("div", "hdr", "Idempotent-Replayed: true"));
+  if (r.headers.get("retry-after")) res.append(el("div", "hdr", "Retry-After: " + r.headers.get("retry-after")));
+  res.append(el("pre", null, short(r.ok ? show(data) : data)));
+  if (r.status === 401) throw new Error("API 金鑰不對或已撤銷（401）：請檢查上面填的金鑰");
+  return { status: r.status, body: data };
+}
+
+/* ---------- the story (same steps as npm run demo:status-chain) ---------- */
+const ctx = {};
+const STEPS = [
+  { title: "平台的上鏈帳戶", why: "交易由平台自己的以太坊帳戶送，呼叫的人不需要錢包。",
+    run: async (c) => { ctx.account = (await call(c, "GET", "/api/v1/chain/account", { show: (b) => pick(b, "address", "network", "balance_wei", "usable", "problem") })).body; } },
+  { title: () => (isBackend() ? "驗證機構簽發一張新的 ISO 證書" : "列出發證者的憑證"),
+    why: () => (isBackend() ? "每次示範用一張新證書，因為撤銷是不可逆的。" : "模擬 API 裡已經有三張，挑一張 active 的。"),
+    run: async (c) => {
+      if (env.mode === "backend") {
+        const r = await call(c, "POST", "/api/v1/credentials/iso", { body: { holder: "fantech", standard: "ISO 9001:2015", number: "WEB-" + Date.now().toString(36).toUpperCase(), scope: "網頁示範", validUntil: "2028-12-31" }, show: (b) => pick(b, "id", "type", "issuer") });
+        if (r.status !== 201) throw new Error("簽發失敗");
+        ctx.cred = r.body.id;
+      } else {
+        const r = await call(c, "GET", "/api/v1/credentials", { show: (b) => b.map((x) => pick(x, "id", "status", "issued")) });
+        ctx.cred = r.body.find((x) => x.issued && x.status === "active")?.id;
+        if (!ctx.cred) throw new Error("沒有 active 的憑證了，按「重新開始」");
+      }
+    } },
+  { title: "查這張憑證的狀態", why: "撤銷、暫停各是一個位元，放在不同的狀態清單；anchor 表示清單目前的版本有沒有上鏈。",
+    run: (c) => call(c, "GET", "/api/v1/credentials/status?credential_id=" + encodeURIComponent(ctx.cred), { show: statusShow }) },
+  { title: "沒帶 Idempotency-Key 就修改狀態", why: "寫入的 API 一定要帶 key，伺服器才分得出「重送」和「新的操作」。預期 400。",
+    run: (c) => call(c, "POST", "/api/v1/credentials/transition", { body: { credential_id: ctx.cred, action: "suspend" } }) },
+  { title: "暫停", why: "伺服器設暫停位元，用發證者的金鑰重簽暫停清單，再公開新版本。",
+    run: (c) => { ctx.k1 = newKey(); return call(c, "POST", "/api/v1/credentials/transition", { key: ctx.k1, body: { credential_id: ctx.cred, action: "suspend" }, show: statusShow }); } },
+  { title: "假裝網路斷了，用同一把 key 重送", why: "回傳的是第一次的結果（Idempotent-Replayed: true），伺服器沒有再做一次。",
+    run: (c) => call(c, "POST", "/api/v1/credentials/transition", { key: ctx.k1, body: { credential_id: ctx.cred, action: "suspend" }, show: statusShow }) },
+  { title: "同一把 key 拿去做別的事", why: "key 和內容綁在一起，換內容會被拒絕。預期 409。",
+    run: (c) => call(c, "POST", "/api/v1/credentials/transition", { key: ctx.k1, body: { credential_id: ctx.cred, action: "revoke" } }) },
+  { title: "持有人想自己恢復", why: "只有發證者能改狀態。預期 403。",
+    run: (c) => call(c, "POST", "/api/v1/credentials/transition", { who: "holder", key: newKey(), body: { credential_id: ctx.cred, action: "reinstate" } }) },
+  { title: "發證者恢復", why: "suspended → active。",
+    run: (c) => call(c, "POST", "/api/v1/credentials/transition", { key: newKey(), body: { credential_id: ctx.cred, action: "reinstate" }, show: statusShow }) },
+  { title: "撤銷，並要求上鏈", why: "撤銷立刻生效；上鏈是另外排的工作，回應裡先拿到工作編號。",
+    run: async (c) => { ctx.rev = (await call(c, "POST", "/api/v1/credentials/transition", { key: newKey(), body: { credential_id: ctx.cred, action: "revoke", anchor: true }, show: statusShow })).body; } },
+  { title: "查上鏈工作的進度", why: "queued → submitted（有交易雜湊）→ confirmed（平台到鏈上讀回並核對後才算完成）。",
+    run: async (c) => {
+      const io = c.querySelector(".io");
+      if (!ctx.rev?.anchor?.id) {
+        io.replaceChildren(el("p", "err", "上鏈沒有排入：" + (ctx.rev?.anchor?.error_description ?? "沒有工作編號") + (ctx.account?.usable === false ? `（伺服器帳戶 ${ctx.account.address} 需要 Sepolia 測試幣）` : "")));
+        return;
+      }
+      const chips = el("div", "chips");
+      for (const s of ["queued", "submitted", "confirmed"]) chips.append(el("span", "chip", s));
+      const path = "/api/v1/chain/anchors/" + ctx.rev.anchor.id;
+      for (let i = 0; i < 240; i++) {
+        const r = await call(c, "GET", path, { show: (j) => pick(j, "id", "state", "lists", "tx_hash", "block", "attestation_uids", "error") });
+        const box = c.querySelector(".io .box:last-child");
+        box.insertBefore(chips, box.children[2] ?? null);
+        [...chips.children].forEach((ch) => ch.classList.toggle("on", ["queued", "submitted", "confirmed"].indexOf(ch.textContent) <= ["queued", "submitted", "confirmed"].indexOf(r.body?.state)));
+        if (r.body?.state === "confirmed" || r.body?.state === "failed") return;
+        await sleep(700);
+      }
+    } },
+  { title: "再查一次狀態", why: "撤銷清單的最新版本已經上鏈（anchor: current）。",
+    run: (c) => call(c, "GET", "/api/v1/credentials/status?credential_id=" + encodeURIComponent(ctx.cred), { show: statusShow }) },
+  { title: "撤銷之後想恢復", why: "撤銷是不可逆的。預期 409 already_revoked。",
+    run: (c) => call(c, "POST", "/api/v1/credentials/transition", { key: newKey(), body: { credential_id: ctx.cred, action: "reinstate" } }) },
+  { title: "任何人驗證這張憑證", why: () => (isBackend() ? "驗證者先確認拿到的狀態清單就是鏈上錨定的最新版本，才相信裡面的位元。" : "只有連到後端時才有（模擬 API 沒有簽章，也沒有驗證）。"),
+    run: async (c) => {
+      if (env.mode !== "backend") { c.querySelector(".io").replaceChildren(el("p", "hint", "模擬模式略過：連到本機後端才能驗證真的簽章與鏈上錨定。")); return; }
+      const state = await (await env.fetch(env.base + "/api/v1/console/state", { headers: { Authorization: "Bearer " + env.tokens.holder } })).json();
+      await call(c, "POST", "/api/v1/verify", { who: "holder", body: { credential: state.state.credentials[ctx.cred].vc },
+        showBody: (b) => ({ credential: `（持有人錢包裡的整張 VC：${b.credential.id}）` }),
+        show: (b) => ({ verdict: b.verdict, checks: b.checks.map((x) => `${x.status === "pass" ? "✓" : x.status === "fail" ? "✗" : "⚠"} ${x.label}：${x.detail}`) }) });
+    } },
+];
+
+/* ---------- page wiring: the list is built once per run-through; each step only updates its own card ---------- */
+let next = 0, busy = false;
+const text = (v) => (typeof v === "function" ? v() : v);
+function build() {
+  $("steps").replaceChildren(...STEPS.map((s, i) => {
+    const li = el("li", "step pending");
+    const btn = el("button", "run", "執行");
+    btn.addEventListener("click", () => runStep(i));
+    const head = el("div", "step-head");
+    head.append(el("span", "num", String(i + 1).padStart(2, "0")), el("h2", null, text(s.title)), btn);
+    li.append(head, el("p", "why", text(s.why)), el("div", "io"));
+    return li;
+  }));
+  refresh();
+}
+function refresh() {
+  [...$("steps").children].forEach((li, i) => {
+    li.classList.toggle("next", i === next);
+    li.classList.toggle("pending", i > next || (i === next && !li.querySelector(".io").childNodes.length));
+    const btn = li.querySelector(".run");
+    btn.disabled = busy || i > next;
+    btn.textContent = i < next ? "再執行一次" : "執行";
+  });
+  $("btnNext").disabled = $("btnAll").disabled = busy || next >= STEPS.length;
+  $("barStatus").textContent = busy ? "執行中…" : next >= STEPS.length ? "全部完成" : `下一步：${next + 1}／${STEPS.length}`;
+}
+function restart() {
+  env = null;
+  next = 0;
+  for (const k of Object.keys(ctx)) delete ctx[k];
+  showMode();
+  build();
+}
+async function runStep(i) {
+  if (busy) return;
+  try {
+    env ??= makeEnv();
+  } catch (e) {
+    $("barStatus").textContent = e.message;
+    return;
+  }
+  if (i === 0 && next === 0) build(); // titles depend on the mode
+  const card = $("steps").children[i];
+  busy = true;
+  card.classList.remove("pending");
+  refresh();
+  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  try {
+    await STEPS[i].run(card);
+    next = Math.max(next, i + 1);
+  } catch (e) {
+    card.querySelector(".io").append(el("p", "err", "這一步失敗：" + e.message));
+  } finally {
+    busy = false;
+    refresh();
+  }
+}
+$("btnNext").addEventListener("click", () => runStep(next));
+$("btnAll").addEventListener("click", async () => {
+  while (next < STEPS.length) {
+    const before = next;
+    await runStep(next);
+    if (next === before) break; // a step failed: stop here
+    await sleep(400);
+  }
+});
+$("btnReset").addEventListener("click", () => { if (!busy) restart(); });
+document.querySelectorAll("input[name=mode]").forEach((r) => r.addEventListener("change", () => { if (!busy) restart(); }));
+for (const id of ["baseUrl", "keyIssuer", "keyHolder"]) $(id).addEventListener("input", () => { env = null; });
+// Served by a platform backend? Then point at it
+if (location.protocol.startsWith("http")) {
+  fetch("/api/v1/health", { cache: "no-store" }).then((r) => r.ok && r.json()).then((h) => { if (h?.ok) $("baseUrl").value = location.origin; }).catch(() => {});
+}
+restart();
+</script>
+</body>
+</html>
