@@ -90,7 +90,7 @@ export function createMockApi({ dailyLimit = 20, stepMs = { submitted: 300, conf
     const at = new Date().toISOString();
     const j = { id: "anc_" + crypto.randomUUID(), kind, state: "queued", tenant: orgId, created_at: at, updated_at: at, chain_id: 11155111, account: MOCK_ACCOUNT,
       lists: kind === "status-lists" ? await Promise.all(pending.map(async (l) => ({ url: l.url, purpose: l.purpose, digest: await digestOf(l) }))) : null,
-      audit_seq: kind === "audit-head" ? 42 : null, schema_tx: null, tx_hash: null, block: null, attestation_uids: [], note: null, error: null };
+      audit_seq: kind === "audit-head" ? 42 : null, schema_tx: null, tx_hash: null, block: null, attestation_uids: [], note: null, error: null, attempts: 0, retry_at: null };
     jobs.push(j);
     advance(j);
     return j;

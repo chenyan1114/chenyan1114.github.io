@@ -39,7 +39,7 @@
       "post": {
         "operationId": "transitionCredential",
         "summary": "Suspend, reinstate or revoke (issuer only)",
-        "description": "Allowed transitions: suspend (active → suspended), reinstate (suspended → active), revoke (active or suspended → revoked). Revocation is final. The server sets the bit, re-signs the status list with the issuer's key and publishes the new version. With anchor: true it also queues a status-lists anchoring job; the change takes effect even if that request is refused (then `anchor` carries the error). Errors: 400 invalid_request / idempotency_key_required, 403 forbidden (holder), 404 not_found, 409 invalid_transition / already_revoked / chain_status / idempotency_conflict / idempotency_in_progress.",
+        "description": "Allowed transitions: suspend (active → suspended), reinstate (suspended → active), revoke (active or suspended → revoked). Revocation is final. Status-list credentials: the server sets the bit, re-signs the status list with the issuer's key and publishes the new version. With anchor: true it also queues a status-lists anchoring job; the change takes effect even if that request is refused (then `anchor` carries the error). On-chain credentials recorded by the platform account (method chain, issued with ledger eas + anchor): the change is an EAS event, so a credential job (suspended / reinstated / revoked) is always queued and returned in `anchor`; `state` is where the credential is heading once every queued event is confirmed, so transitions can follow each other without waiting. Errors: 400 invalid_request / idempotency_key_required, 403 forbidden (holder), 404 not_found, 409 invalid_transition / already_revoked / chain_status (on chain, but written by the issuer's own wallet) / not_on_chain (issuance not recorded yet) / account_unfunded / idempotency_conflict / idempotency_in_progress, 429 quota_exceeded.",
         "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TransitionRequest" } } } },
         "responses": {
@@ -69,7 +69,7 @@
       "post": {
         "operationId": "requestAnchor",
         "summary": "Create an anchoring job (asynchronous)",
-        "description": "status-lists: every status list of the tenant (of all tenants for the platform operator) whose current version is not anchored yet, in one EAS multiAttest transaction. audit-head: the head of the audit hash chain (platform operator only). Returns 202 with the job; poll GET /api/v1/chain/anchors/{id}. While a job of the same kind is still queued, that job is returned instead of a new one. Errors: 400 invalid_request / idempotency_key_required, 403 forbidden, 409 nothing_to_anchor / anchor_account_mismatch / account_unfunded / audit_chain_broken / idempotency_conflict, 429 quota_exceeded (with Retry-After).",
+        "description": "status-lists: every status list of the tenant (of all tenants for the platform operator) whose current version is not anchored yet, in one EAS multiAttest transaction. audit-head: the head of the audit hash chain (platform operator only). Returns 202 with the job; poll GET /api/v1/chain/anchors/{id}. credential: one lifecycle event (`action`, default issued) of an on-chain credential recorded by the platform account, e.g. to resend an issuance whose job failed; never coalesced. While a status-lists or audit-head job is still queued, that job is returned instead of a new one. Errors: 400 invalid_request / idempotency_key_required, 403 forbidden, 409 nothing_to_anchor / anchor_account_mismatch / account_unfunded / audit_chain_broken / idempotency_conflict, 429 quota_exceeded (with Retry-After).",
         "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AnchorRequest" } } } },
         "responses": {
@@ -171,8 +171,16 @@
         "properties": {
           "credential_id": { "type": "string" }, "type": { "type": "string" }, "issuer": { "type": "string" },
           "method": { "type": "string", "enum": ["status-list", "chain"] },
-          "state": { "oneOf": [{ "$ref": "#/components/schemas/State" }, { "type": "null" }], "description": "null when method is chain" },
+          "state": { "oneOf": [{ "$ref": "#/components/schemas/State" }, { "const": "unrecorded" }, { "type": "null" }], "description": "Status list: the current state. On chain via the platform account: the state once the queued events are confirmed (unrecorded = issuance not on chain yet). On chain via the issuer's own wallet: null (ask POST /api/v1/verify)" },
           "entries": { "type": "array", "items": { "$ref": "#/components/schemas/StatusEntry" } },
+          "chain": {
+            "type": "object", "description": "Only for on-chain credentials recorded by the platform account",
+            "properties": {
+              "recorder": { "type": "string", "description": "The platform account; the issuer's did.json lists it as DppLedgerAccount" },
+              "recorded": { "type": "array", "items": { "type": "object", "properties": { "action": { "type": "string" }, "tx_hash": { "type": "string" }, "at": { "type": "string" }, "explorer": { "type": "string" } } } },
+              "pending": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "action": { "type": "string" }, "state": { "type": "string" } } } }
+            }
+          },
           "note": { "type": "string" }
         }
       },
@@ -205,12 +213,17 @@
       },
       "AnchorRequest": {
         "type": "object", "required": ["kind"], "additionalProperties": false,
-        "properties": { "kind": { "type": "string", "enum": ["status-lists", "audit-head"] } }
+        "properties": {
+          "kind": { "type": "string", "enum": ["status-lists", "audit-head", "credential"] },
+          "credential_id": { "type": "string", "description": "kind credential only" },
+          "action": { "type": "string", "enum": ["issued", "suspended", "reinstated", "revoked"], "default": "issued", "description": "kind credential only" }
+        }
       },
       "AnchorJob": {
         "type": "object", "required": ["id", "kind", "state", "created_at", "updated_at", "chain_id"],
         "properties": {
-          "id": { "type": "string" }, "kind": { "type": "string", "enum": ["status-lists", "audit-head"] },
+          "id": { "type": "string" }, "kind": { "type": "string", "enum": ["status-lists", "audit-head", "credential"] },
+          "credential_id": { "type": "string", "description": "kind credential only" }, "action": { "type": "string", "description": "kind credential only: issued / suspended / reinstated / revoked" },
           "state": { "type": "string", "enum": ["queued", "submitted", "confirmed", "failed"], "description": "queued → submitted (tx_hash known) → confirmed (receipt read, attestations checked and recorded) | failed" },
           "tenant": { "type": "string" }, "created_at": { "type": "string" }, "updated_at": { "type": "string" },
           "chain_id": { "const": 11155111 }, "account": { "type": "string" },
@@ -220,7 +233,9 @@
           "tx_hash": { "type": ["string", "null"] }, "block": { "type": ["integer", "null"] },
           "attestation_uids": { "type": "array", "items": { "type": "string" } },
           "explorer": { "type": ["string", "null"] }, "attestations": { "type": "array", "items": { "type": "string" } },
-          "note": { "type": ["string", "null"] }, "error": { "type": ["string", "null"] }
+          "note": { "type": ["string", "null"], "description": "While retrying: why, and when the next attempt is" }, "error": { "type": ["string", "null"] },
+          "attempts": { "type": "integer", "description": "Retries after transient RPC errors (rate limit, timeout); the job keeps its state meanwhile" },
+          "retry_at": { "type": ["string", "null"], "description": "When the next retry runs, if one is scheduled" }
         }
       }
     }

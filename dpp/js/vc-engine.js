@@ -288,7 +288,7 @@ const VcEngine = {
       if (this.kind(vc) === "erc1056") {
         res = await recordVcEvent(wallet, action, vc);
       } else {
-        const schema = action === "suspended" ? "suspension" : action === "issued" ? "vc" : null;
+        const schema = easVcEventSchema(action);
         if (schema) {
           const reader = EAS.reader(rpcUrl);
           try {

@@ -32,6 +32,8 @@ header p { margin: 0; color: var(--ink-2); max-width: 760px; }
 .modes label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
 .backend { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
 .backend label { display: grid; gap: 4px; font-size: 13px; color: var(--ink-2); }
+.backend .hint, .backend .check { grid-column: 1 / -1; margin: 0; }
+.backend .check { display: flex; gap: 8px; align-items: center; }
 input[type=text], input[type=password] { font: 14px var(--mono); padding: 7px 9px; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); color: var(--ink); width: 100%; }
 .hint { font-size: 13px; color: var(--ink-2); margin: 8px 0 0; }
 .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; position: sticky; top: 0; z-index: 2; background: var(--paper); padding: 10px 0; border-bottom: 1px solid var(--rule); }
@@ -85,6 +87,8 @@ footer { margin-top: 32px; font-size: 13px; color: var(--ink-2); }
       <label>後端網址<input type="text" id="baseUrl" value="http://localhost:4000" spellcheck="false"></label>
       <label>發證者 API 金鑰（tqv）<input type="password" id="keyIssuer" autocomplete="off" spellcheck="false" placeholder="dpp_tqv_…"></label>
       <label>持有人 API 金鑰（fantech）<input type="password" id="keyHolder" autocomplete="off" spellcheck="false" placeholder="dpp_fantech_…"></label>
+      <label class="check"><input type="checkbox" id="chainIssue"> 簽發也上鏈：證書的狀態改記在 Sepolia 的 EAS，由平台帳戶逐張寫入（每個事件一筆交易）</label>
+      <p class="hint" id="keysNote">從 http://localhost:4000/handoff/status-chain/demo.html 打開時，金鑰會自動填入。</p>
     </div>
   </section>
 
@@ -113,10 +117,14 @@ const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const newKey = () => crypto.randomUUID();
 const isBackend = () => document.querySelector("input[name=mode]:checked").value === "backend";
+const onChain = () => isBackend() && $("chainIssue").checked; // the credential's own status lives on chain (EAS)
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const short = (v) => JSON.stringify(v, (k, x) => (typeof x === "string" && x.length > 66 ? x.slice(0, 38) + "…" + x.slice(-12) : x), 2);
 const pick = (o, ...ks) => Object.fromEntries(ks.filter((k) => o && k in o).map((k) => [k, o[k]]));
-const statusShow = (b) => ({ ...pick(b, "credential_id", "previous_state", "state", "method"), entries: b.entries?.map((e) => ({ purpose: e.purpose, set: e.set, anchor: e.anchor.state })), ...(b.anchor !== undefined && { anchor: b.anchor && (b.anchor.id ? pick(b.anchor, "id", "state") : b.anchor) }) });
+const statusShow = (b) => ({ ...pick(b, "credential_id", "previous_state", "state", "method"),
+  ...(b.entries?.length && { entries: b.entries.map((e) => ({ purpose: e.purpose, set: e.set, anchor: e.anchor.state })) }),
+  ...(b.chain && { chain: { recorded: b.chain.recorded.map((x) => x.action), pending: b.chain.pending.map((x) => `${x.action}（${x.state}）`) } }),
+  ...(b.anchor !== undefined && { anchor: b.anchor && (b.anchor.id ? pick(b.anchor, "id", "action", "state") : b.anchor) }) });
 
 /* ---------- where requests go ---------- */
 let env; // { mode, base, fetch, tokens: { issuer, holder }, shownToken(who) }
@@ -130,7 +138,7 @@ function makeEnv() {
   const issuer = $("keyIssuer").value.trim(), holder = $("keyHolder").value.trim();
   if (!/^https?:\/\/[^/]+$/.test(base)) throw new Error("後端網址要像 http://localhost:4000（不含路徑）");
   if (!issuer || !holder) throw new Error("請填發證者（tqv）與持有人（fantech）的 API 金鑰：在 data/platform/api-keys.local.json");
-  return { mode, base, fetch: (u, i) => fetch(u, i), tokens: { issuer, holder }, shownToken: (t) => t.slice(0, t.lastIndexOf("_") + 1) + "…（隱藏）" };
+  return { mode, base, fetch: (u, i) => fetch(u, i), tokens: { issuer, holder }, shownToken: (t) => (/^dpp_[a-z0-9-]+_/i.exec(t)?.[0] ?? "") + "…（隱藏）" }; // the random part may contain "_" too
 }
 function showMode() {
   const mode = document.querySelector("input[name=mode]:checked").value;
@@ -174,23 +182,30 @@ const STEPS = [
   { title: "平台的上鏈帳戶", why: "交易由平台自己的以太坊帳戶送，呼叫的人不需要錢包。",
     run: async (c) => { ctx.account = (await call(c, "GET", "/api/v1/chain/account", { show: (b) => pick(b, "address", "network", "balance_wei", "usable", "problem") })).body; } },
   { title: () => (isBackend() ? "驗證機構簽發一張新的 ISO 證書" : "列出發證者的憑證"),
-    why: () => (isBackend() ? "每次示範用一張新證書，因為撤銷是不可逆的。" : "模擬 API 裡已經有三張，挑一張 active 的。"),
+    why: () => (onChain() ? "ledger: eas 加 anchor: true：證書的 credentialStatus 指向 EAS，紀錄帳戶是平台帳戶（發證者的 did.json 會公布它），並排入「簽發」上鏈工作。"
+      : isBackend() ? "每次示範用一張新證書，因為撤銷是不可逆的。" : "模擬 API 裡已經有三張，挑一張 active 的。"),
     run: async (c) => {
       if (env.mode === "backend") {
-        const r = await call(c, "POST", "/api/v1/credentials/iso", { body: { holder: "fantech", standard: "ISO 9001:2015", number: "WEB-" + Date.now().toString(36).toUpperCase(), scope: "網頁示範", validUntil: "2028-12-31" }, show: (b) => pick(b, "id", "type", "issuer") });
+        const chain = onChain();
+        const body = { holder: "fantech", standard: "ISO 9001:2015", number: "WEB-" + Date.now().toString(36).toUpperCase(), scope: "網頁示範", validUntil: "2028-12-31", ...(chain && { ledger: "eas", anchor: true }) };
+        const r = await call(c, "POST", "/api/v1/credentials/iso", { body, show: (b) => (chain
+          ? { credential: { ...pick(b.credential, "id", "issuer"), credentialStatus: b.credential?.credentialStatus }, anchor: b.anchor && pick(b.anchor, "id", "kind", "action", "state", "error", "error_description") }
+          : pick(b, "id", "type", "issuer")) });
         if (r.status !== 201) throw new Error("簽發失敗");
-        ctx.cred = r.body.id;
+        ctx.cred = chain ? r.body.credential.id : r.body.id;
       } else {
         const r = await call(c, "GET", "/api/v1/credentials", { show: (b) => b.map((x) => pick(x, "id", "status", "issued")) });
         ctx.cred = r.body.find((x) => x.issued && x.status === "active")?.id;
         if (!ctx.cred) throw new Error("沒有 active 的憑證了，按「重新開始」");
       }
     } },
-  { title: "查這張憑證的狀態", why: "撤銷、暫停各是一個位元，放在不同的狀態清單；anchor 表示清單目前的版本有沒有上鏈。",
+  { title: "查這張憑證的狀態", why: () => (onChain() ? "method: chain。state 是排隊中的事件都上鏈後的狀態；chain.recorded 是已確認的事件，pending 是還在排隊的。"
+      : "撤銷、暫停各是一個位元，放在不同的狀態清單；anchor 表示清單目前的版本有沒有上鏈。"),
     run: (c) => call(c, "GET", "/api/v1/credentials/status?credential_id=" + encodeURIComponent(ctx.cred), { show: statusShow }) },
   { title: "沒帶 Idempotency-Key 就修改狀態", why: "寫入的 API 一定要帶 key，伺服器才分得出「重送」和「新的操作」。預期 400。",
     run: (c) => call(c, "POST", "/api/v1/credentials/transition", { body: { credential_id: ctx.cred, action: "suspend" } }) },
-  { title: "暫停", why: "伺服器設暫停位元，用發證者的金鑰重簽暫停清單，再公開新版本。",
+  { title: "暫停", why: () => (onChain() ? "鏈上證書：排入「暫停」上鏈工作（EAS attestation，refUID 指向簽發紀錄）。不用等前一筆確認，工作會照順序送出。"
+      : "伺服器設暫停位元，用發證者的金鑰重簽暫停清單，再公開新版本。"),
     run: (c) => { ctx.k1 = newKey(); return call(c, "POST", "/api/v1/credentials/transition", { key: ctx.k1, body: { credential_id: ctx.cred, action: "suspend" }, show: statusShow }); } },
   { title: "假裝網路斷了，用同一把 key 重送", why: "回傳的是第一次的結果（Idempotent-Replayed: true），伺服器沒有再做一次。",
     run: (c) => call(c, "POST", "/api/v1/credentials/transition", { key: ctx.k1, body: { credential_id: ctx.cred, action: "suspend" }, show: statusShow }) },
@@ -200,9 +215,11 @@ const STEPS = [
     run: (c) => call(c, "POST", "/api/v1/credentials/transition", { who: "holder", key: newKey(), body: { credential_id: ctx.cred, action: "reinstate" } }) },
   { title: "發證者恢復", why: "suspended → active。",
     run: (c) => call(c, "POST", "/api/v1/credentials/transition", { key: newKey(), body: { credential_id: ctx.cred, action: "reinstate" }, show: statusShow }) },
-  { title: "撤銷，並要求上鏈", why: "撤銷立刻生效；上鏈是另外排的工作，回應裡先拿到工作編號。",
+  { title: () => (onChain() ? "撤銷" : "撤銷，並要求上鏈"), why: () => (onChain() ? "鏈上證書：撤銷就是撤回（revoke）簽發的 attestation，排在前面的事件之後送出。"
+      : "撤銷立刻生效；上鏈是另外排的工作，回應裡先拿到工作編號。"),
     run: async (c) => { ctx.rev = (await call(c, "POST", "/api/v1/credentials/transition", { key: newKey(), body: { credential_id: ctx.cred, action: "revoke", anchor: true }, show: statusShow })).body; } },
-  { title: "查上鏈工作的進度", why: "queued → submitted（有交易雜湊）→ confirmed（平台到鏈上讀回並核對後才算完成）。",
+  { title: "查上鏈工作的進度", why: () => (onChain() ? "等「撤銷」這筆確認：簽發、暫停、恢復會先依序上鏈，每筆約 10–20 秒。"
+      : "queued → submitted（有交易雜湊）→ confirmed（平台到鏈上讀回並核對後才算完成）。"),
     run: async (c) => {
       const io = c.querySelector(".io");
       if (!ctx.rev?.anchor?.id) {
@@ -212,20 +229,22 @@ const STEPS = [
       const chips = el("div", "chips");
       for (const s of ["queued", "submitted", "confirmed"]) chips.append(el("span", "chip", s));
       const path = "/api/v1/chain/anchors/" + ctx.rev.anchor.id;
-      for (let i = 0; i < 240; i++) {
-        const r = await call(c, "GET", path, { show: (j) => pick(j, "id", "state", "lists", "tx_hash", "block", "attestation_uids", "error") });
+      for (let i = 0; i < 900; i++) { // a public RPC that rate-limits makes the backend retry for a few minutes
+        const r = await call(c, "GET", path, { show: (j) => pick(j, "id", "kind", "action", "state", "lists", "tx_hash", "block", "attestation_uids", "note", "error") });
         const box = c.querySelector(".io .box:last-child");
         box.insertBefore(chips, box.children[2] ?? null);
         [...chips.children].forEach((ch) => ch.classList.toggle("on", ["queued", "submitted", "confirmed"].indexOf(ch.textContent) <= ["queued", "submitted", "confirmed"].indexOf(r.body?.state)));
         if (r.body?.state === "confirmed" || r.body?.state === "failed") return;
-        await sleep(700);
+        await sleep(r.body?.retry_at ? 2000 : 700);
       }
     } },
-  { title: "再查一次狀態", why: "撤銷清單的最新版本已經上鏈（anchor: current）。",
+  { title: "再查一次狀態", why: () => (onChain() ? "四個事件都在鏈上了：issued → suspended → reinstated → revoked，每筆都可以在 Etherscan 查到。"
+      : "撤銷清單的最新版本已經上鏈（anchor: current）。"),
     run: (c) => call(c, "GET", "/api/v1/credentials/status?credential_id=" + encodeURIComponent(ctx.cred), { show: statusShow }) },
   { title: "撤銷之後想恢復", why: "撤銷是不可逆的。預期 409 already_revoked。",
     run: (c) => call(c, "POST", "/api/v1/credentials/transition", { key: newKey(), body: { credential_id: ctx.cred, action: "reinstate" } }) },
-  { title: "任何人驗證這張憑證", why: () => (isBackend() ? "驗證者先確認拿到的狀態清單就是鏈上錨定的最新版本，才相信裡面的位元。" : "只有連到後端時才有（模擬 API 沒有簽章，也沒有驗證）。"),
+  { title: "任何人驗證這張憑證", why: () => (onChain() ? "驗證者直接讀 EAS：找發證者 did.json 公布的帳戶寫的紀錄，核對 VC 摘要，看有沒有被撤回。"
+      : isBackend() ? "驗證者先確認拿到的狀態清單就是鏈上錨定的最新版本，才相信裡面的位元。" : "只有連到後端時才有（模擬 API 沒有簽章，也沒有驗證）。"),
     run: async (c) => {
       if (env.mode !== "backend") { c.querySelector(".io").replaceChildren(el("p", "hint", "模擬模式略過：連到本機後端才能驗證真的簽章與鏈上錨定。")); return; }
       const state = await (await env.fetch(env.base + "/api/v1/console/state", { headers: { Authorization: "Bearer " + env.tokens.holder } })).json();
@@ -303,11 +322,23 @@ $("btnAll").addEventListener("click", async () => {
 });
 $("btnReset").addEventListener("click", () => { if (!busy) restart(); });
 document.querySelectorAll("input[name=mode]").forEach((r) => r.addEventListener("change", () => { if (!busy) restart(); }));
+$("chainIssue").addEventListener("change", () => { if (!busy) restart(); });
 for (const id of ["baseUrl", "keyIssuer", "keyHolder"]) $(id).addEventListener("input", () => { env = null; });
-// Served by a platform backend? Then point at it
-if (location.protocol.startsWith("http")) {
-  fetch("/api/v1/health", { cache: "no-store" }).then((r) => r.ok && r.json()).then((h) => { if (h?.ok) $("baseUrl").value = location.origin; }).catch(() => {});
+// Served by a platform backend? Then point at it, and on a local demo server also fill in the demo tenants' keys
+// (GET /api/v1/demo/api-keys answers only same-origin pages on localhost; anywhere else it is a 403 or missing)
+async function detectBackend() {
+  const h = await fetch("/api/v1/health", { cache: "no-store" }).then((r) => r.ok && r.json()).catch(() => null);
+  if (!h?.ok) return;
+  $("baseUrl").value = location.origin;
+  const k = await fetch("/api/v1/demo/api-keys", { cache: "no-store" }).then((r) => r.ok && r.json()).catch(() => null);
+  if (!k?.keys?.tqv || !k.keys.fantech || busy) return;
+  $("keyIssuer").value = k.keys.tqv;
+  $("keyHolder").value = k.keys.fantech;
+  $("keysNote").textContent = "已從本機後端自動填入 tqv 與 fantech 的金鑰（api-keys.local.json）。";
+  document.querySelector("input[name=mode][value=backend]").checked = true;
+  restart();
 }
+if (location.protocol.startsWith("http")) detectBackend();
 restart();
 </script>
 </body>

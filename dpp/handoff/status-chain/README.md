@@ -19,7 +19,7 @@ The contract test `test/status-chain-test.mjs` (`npm run test:status-chain`) run
 
 ## Start
 
-The quickest look: open `demo.html` (on the site at https://chenyan1114.github.io/dpp/handoff/status-chain/demo.html, or from `npm run platform-server` at http://localhost:4000/handoff/status-chain/demo.html). It needs http(s), because module scripts don't load from `file://`. Its backend mode keeps the two API keys in the tab's memory only.
+The quickest look: open `demo.html` (on the site at https://chenyan1114.github.io/dpp/handoff/status-chain/demo.html, or from `npm run platform-server` at http://localhost:4000/handoff/status-chain/demo.html). It needs http(s), because module scripts don't load from `file://`. Its backend mode keeps the two API keys in the tab's memory only. Opened from a local demo backend (`http://localhost:…`), it fills them in from `GET /api/v1/demo/api-keys`, which answers only same-origin pages over a direct loopback connection and carries no CORS header; a backend started with `--public-url` always refuses it.
 
 
 Against the mock (nothing else needed):
@@ -78,6 +78,13 @@ console.log(job.tx_hash, job.attestations);
 - The same key with a different payload returns 409 `idempotency_conflict`.
 - Only successful responses are stored, for 24 hours.
 - Never retry 400, 403 or 409 automatically. 429 carries `Retry-After`.
+- On-chain credentials: `POST /api/v1/credentials/iso` (not part of this contract) with `ledger: "eas", anchor: true`
+  binds the platform account as the issuer's status account (published in its did.json), issues a credential whose
+  `credentialStatus` names that account, and queues a `credential` job (`issued`); the response is
+  `{ credential, anchor }`. Its transitions then queue `suspended` / `reinstated` / `revoked` jobs, which run in order.
+  The mock does not simulate these.
+- Anchoring jobs retry transient RPC errors (rate limits, timeouts) on the server by themselves: the job keeps its
+  state, `attempts` counts the retries, `retry_at` and `note` say when and why. Keep polling; only `failed` is final.
 
 **Errors** are `{ error, error_description }`. `error` is a stable code; the description is Traditional Chinese for
 display. Codes:

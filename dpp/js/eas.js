@@ -115,10 +115,16 @@ async function easEnsureSchema(wallet, name, reader) {
   return sendEasTx(wallet, "register", [s.def, requireEthers().ZeroAddress, s.revocable]);
 }
 
-function easAttest(wallet, name, values, { recipient, refUID } = {}) {
+/* Contract call arguments, shared by MetaMask (sendEasTx) and the platform backend's own account (server/platform/chain.mjs) */
+function easAttestArgs(name, values, { recipient, refUID } = {}) {
   const e = requireEthers();
-  return sendEasTx(wallet, "attest", [{ schema: easSchemaUid(name), data: { recipient: recipient ?? e.ZeroAddress,
-    expirationTime: 0, revocable: EAS.schemas[name].revocable, refUID: refUID ?? e.ZeroHash, data: easEncode(name, values), value: 0 } }]);
+  return [{ schema: easSchemaUid(name), data: { recipient: recipient ?? e.ZeroAddress,
+    expirationTime: 0, revocable: EAS.schemas[name].revocable, refUID: refUID ?? e.ZeroHash, data: easEncode(name, values), value: 0 } }];
+}
+const easRevokeArgs = (name, uid) => [{ schema: easSchemaUid(name), data: { uid, value: 0 } }];
+
+function easAttest(wallet, name, values, opts) {
+  return sendEasTx(wallet, "attest", easAttestArgs(name, values, opts));
 }
 
 /* Several attestations under one schema in one transaction; the result's uids are in the same order */
@@ -129,7 +135,7 @@ function easMultiAttest(wallet, name, valuesList) {
   return sendEasTx(wallet, "multiAttest", [[{ schema: easSchemaUid(name), data }]]);
 }
 
-const easRevoke = (wallet, name, uid) => sendEasTx(wallet, "revoke", [{ schema: easSchemaUid(name), data: { uid, value: 0 } }]);
+const easRevoke = (wallet, name, uid) => sendEasTx(wallet, "revoke", easRevokeArgs(name, uid));
 
 /* ---------- VC lifecycle as attestations ---------- */
 /* fromBlock: the chain head when the VC was built; its attestations can only be newer, so log searches start there */
@@ -183,18 +189,26 @@ async function easVcState(reader, attester, vc, fromBlock) {
   return st;
 }
 
-/* The transaction for one action; st is the current state (from easVcState), already checked by ledgerRefusal */
-async function easRecordVcEvent(wallet, action, vc, st) {
+/* The schema an action attests under (it must be registered first), or null for a revocation */
+const easVcEventSchema = (action) => ({ issued: "vc", suspended: "suspension" })[action] ?? null;
+
+/* The transaction for one action as { method, args }; st is the current state (from easVcState), already checked
+   by ledgerRefusal */
+async function easVcEventTx(action, vc, st) {
   if (action === "issued") {
     const holder = String(vc.credentialSubject?.id ?? "");
     let recipient;
     try { if (holder.startsWith("did:ethr:")) recipient = DID_METHODS["did:ethr:"].parse(holder).address; } catch {}
-    return easAttest(wallet, "vc", [vcStatusKey(vc), await vcDigest(vc)], { recipient });
+    return { method: "attest", args: easAttestArgs("vc", [vcStatusKey(vc), await vcDigest(vc)], { recipient }) };
   }
-  if (action === "suspended") return easAttest(wallet, "suspension", [vcStatusKey(vc)], { refUID: st.issued.uid });
-  if (action === "reinstated") return easRevoke(wallet, "suspension", st.suspended.uid);
-  if (action === "revoked") return easRevoke(wallet, "vc", st.issued.uid);
+  if (action === "suspended") return { method: "attest", args: easAttestArgs("suspension", [vcStatusKey(vc)], { refUID: st.issued.uid }) };
+  if (action === "reinstated") return { method: "revoke", args: easRevokeArgs("suspension", st.suspended.uid) };
+  if (action === "revoked") return { method: "revoke", args: easRevokeArgs("vc", st.issued.uid) };
   throw new Error("未知的動作：" + action);
+}
+async function easRecordVcEvent(wallet, action, vc, st) {
+  const { method, args } = await easVcEventTx(action, vc, st);
+  return sendEasTx(wallet, method, args);
 }
 
 STATUS_METHODS[EAS.statusType] = {
