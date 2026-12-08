@@ -1,0 +1,36 @@
+{
+  "name": "dpp-vc-demo",
+  "private": true,
+  "description": "dependencies: the EUDI wallet bridge and the DPP platform backend in server/. devDependencies: tests only (the page loads the same resolver versions from a CDN; keep them in sync with ETHR.resolverModules and WEB.resolverModules)",
+  "scripts": {
+    "test": "node test/test.js",
+    "deploy": "node scripts/deploy.js",
+    "publish-status": "node scripts/publish-status.js",
+    "server": "node server/index.mjs",
+    "test:eudi": "node test/eudi-test.mjs",
+    "test:platform": "node test/platform-test.js",
+    "platform-server": "node server/platform/index.mjs",
+    "test:platform-server": "node test/platform-server-test.mjs",
+    "test:status-chain": "node test/status-chain-test.mjs",
+    "handoff:mock": "node handoff/status-chain/mock-server.mjs",
+    "handoff:sums": "node scripts/handoff-sums.mjs",
+    "demo:status-chain": "node scripts/demo-status-chain.mjs"
+  },
+  "devDependencies": {
+    "ethr-did-resolver": "14.1.4"
+  },
+  "dependencies": {
+    "@openid4vc/oauth2": "0.8.1",
+    "@openid4vc/openid4vci": "0.8.1",
+    "@openid4vc/openid4vp": "0.8.1",
+    "@openid4vc/utils": "0.8.1",
+    "@peculiar/x509": "2.2.0",
+    "@sd-jwt/crypto-nodejs": "0.19.0",
+    "@sd-jwt/sd-jwt-vc": "0.23.1",
+    "did-resolver": "5.0.1",
+    "ethers": "6.17.0",
+    "jose": "6.2.13",
+    "reflect-metadata": "0.2.2",
+    "web-did-resolver": "3.2.0"
+  }
+}

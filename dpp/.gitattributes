@@ -1,0 +1,2 @@
+# Handoff packages ship SHA256SUMS.json: keep their bytes exactly as hashed (LF), whatever core.autocrlf says
+handoff/** text eol=lf
